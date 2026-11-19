@@ -1,0 +1,124 @@
+Metadata-Version: 2.4
+Name: autonomous-car-lab
+Version: 0.1.0
+Summary: Modular 2D Autonomous Driving Lab for Classical Control, Computer Vision, and Reinforcement Learning
+Requires-Python: >=3.9
+Description-Content-Type: text/markdown
+Requires-Dist: numpy>=1.24.0
+Requires-Dist: scipy>=1.10.0
+Requires-Dist: opencv-python-headless>=4.8.0
+Requires-Dist: gymnasium>=0.29.1
+Requires-Dist: torch>=2.1.0
+Requires-Dist: stable-baselines3>=2.2.1
+Requires-Dist: onnx>=1.15.0
+Requires-Dist: onnxruntime>=1.16.0
+Requires-Dist: pygame>=2.5.2
+Requires-Dist: matplotlib>=3.7.0
+
+# 🏎️ `autonomous-car-lab` — 2D Autonomous Driving Benchmark (Control, Vision & RL)
+
+Plateforme modulaire en Python conçue pour développer, évaluer et comparer des algorithmes de **contrôle classique**, de **vision par ordinateur embarquée** et d'**apprentissage par renforcement (RL)** sur un simulateur de véhicule 2D réaliste et **100% compatible Headless (Google Colab / serveurs sans serveur X)** comme en local.
+
+---
+
+## 📁 Arborescence du Projet
+
+```text
+autonomous-car-lab/
+├── pyproject.toml                 # Configuration du package installable (`pip install -e .`)
+├── requirements.txt               # Dépendances Python (NumPy, SciPy, OpenCV, Gymnasium, PyTorch, SB3, ONNX)
+├── README.md                      # Documentation et guide de démarrage
+├── notebooks/
+│   └── colab_runner.ipynb         # Notebook clé-en-main pour Google Colab (GPU, ONNX, RL, Vidéo MP4)
+├── scripts/
+│   └── play_manual.py             # Validation interactive : conduite clavier vs pilote Stanley côte à côte
+└── src/
+    ├── __init__.py
+    ├── env/
+    │   ├── __init__.py
+    │   ├── physics.py             # Modèle bicyclette cinématique/dynamique EECS 461 (dt = 0.05s, RK2)
+    │   ├── track.py               # Génération procédurale par splines cubiques périodiques & rendu OpenCV
+    │   ├── car_env.py             # Environnement Gymnasium Dict("image": 64x64x3, "state": 7D)
+    │   └── wrappers.py            # VisualPerturbationWrapper (occlusions + FIFO) & RandomShiftWrapper (DrQ-v2)
+    ├── controllers/
+    │   ├── __init__.py
+    │   └── stanley.py             # Contrôleur non-linéaire Stanley + anticipation courbure + régulateur PI
+    ├── vision/
+    │   ├── __init__.py
+    │   ├── state_estimator.py     # CNN PyTorch (3,64,64) -> [lat_err, head_err, curv_1] + collecte Stanley
+    │   └── export_onnx.py         # Export ONNX FP32, quantization dynamique INT8 et benchmark CPU (ms/frame)
+    └── rl/
+        ├── __init__.py
+        └── train_rl.py            # Entraînement PPO / SAC (Oracle "state", End-to-End "image", DrQ "image_drq")
+```
+
+---
+
+## ⚙️ Caractéristiques Techniques
+
+1. **Rendu 100% Headless (`numpy` + `opencv-python`) :**
+   - La carte haute résolution du circuit et l'extraction de la caméra embarquée `64x64` (`cv2.warpAffine` inverse) s'exécutent intégralement en mémoire CPU sans serveur d'affichage X11 ni Pygame.
+   - `pygame` n'est importé paresseusement que lorsque `render_mode="human"` ou via `scripts/play_manual.py`.
+2. **Modèle Physique Bicyclette (EECS 461) (`dt = 0.05s`) :**
+   - État fondamental : $[x, y, \psi, v]$.
+   - Actions continues normalisées dans $[-1, 1]^2$ : $[\delta_{\text{norm}}, u_{\text{long}}]$ avec saturation de braquage ($\delta_{\max} = 0.5\text{ rad}$), limitation de vitesse d'actionneur, accélération moteur, freinage, traînée aérodynamique ($c_{\text{drag}} v|v|$), résistance au roulement et saturation par le cercle d'adhérence latérale ($\mu g$).
+3. **Circuits Procéduraux par Splines Cubiques Périodiques (`scipy.interpolate.CubicSpline`) :**
+   - Re-paramétrisation par abscisse curviligne $s$, calcul analytique des dérivées premières et secondes pour la courbure $\kappa(s)$, vibreurs rouge/blanc alternés sur les bordures et ligne centrale pointillée.
+4. **Environnement Gymnasium Multi-Modal (`Dict`) :**
+   - `"image"` : `uint8 (64, 64, 3)` centrée devant le véhicule et orientée selon son cap $\psi$ (le véhicule pointe toujours vers le haut de l'image).
+   - `"state"` : `float32 (7,)` normalisé contenant $[v, \dot{\psi}, e_y, e_\psi, \kappa(s+5\text{m}), \kappa(s+12\text{m}), \kappa(s+22\text{m})]$.
+
+---
+
+## 🚀 Installation & Tests Rapides en Local
+
+### 1. Création de l'environnement virtuel et installation
+```bash
+python -m venv .venv
+# Sur Windows (PowerShell) :
+.venv\Scripts\Activate.ps1
+# Sur Linux / macOS :
+# source .venv/bin/activate
+
+pip install -r requirements.txt
+pip install -e .
+```
+
+### 2. Lancer la validation interactive (Clavier vs Pilote Automatique Stanley)
+```bash
+python scripts/play_manual.py
+```
+- **`TAB` ou Clic sur le bouton à l'écran** : Bascule entre **Conduite Manuelle** (Flèches / ZQSD / WASD) et **Pilote Automatique Stanley**.
+- **`P`** : Active / désactive en direct les perturbations visuelles (masques d'occlusion noirs + retard caméra).
+- **`R`** : Génère un nouveau circuit aléatoire.
+
+*(Pour vérifier le script sans ouvrir de fenêtre graphique : `python scripts/play_manual.py --headless-steps 100`)*
+
+### 3. Entraîner le CNN d'Estimation d'État & Exporter en ONNX INT8
+```bash
+# Collecte un dataset avec le pilote Stanley et entraîne le CNN PyTorch :
+python -m src.vision.state_estimator --samples 4000 --epochs 15
+
+# Exporte en ONNX FP32, applique la quantization dynamique INT8 et mesure la latence CPU (ms/frame) :
+python -m src.vision.export_onnx --checkpoint checkpoints/state_estimator.pt --runs 500
+```
+
+### 4. Entraîner un Agent RL (PPO ou SAC) avec Stable-Baselines3
+```bash
+# 1) Agent Oracle sur le vecteur "state" 7D :
+python -m src.rl.train_rl --algo ppo --mode state --timesteps 50000
+
+# 2) Agent End-to-End sur la caméra "image" (64x64x3) :
+python -m src.rl.train_rl --algo ppo --mode image --timesteps 100000
+
+# 3) Agent End-to-End robuste avec RandomShiftWrapper (±4 px, type DrQ-v2) et perturbations visuelles :
+python -m src.rl.train_rl --algo sac --mode image_drq --perturb --timesteps 100000
+```
+
+---
+
+## ☁️ Exécution sur Google Colab
+
+1. Ouvrez `notebooks/colab_runner.ipynb` dans **Google Colab** (ou uploadez le dossier du projet dans votre session Colab / Google Drive).
+2. Activez l'accélérateur matériel GPU : **Exécution > Modifier le type d'exécution > T4 GPU**.
+3. Exécutez toutes les cellules : le notebook fonctionne sans serveur X, entraîne les modèles Vision & RL et affiche la vidéo MP4 d'évaluation directement dans le navigateur.

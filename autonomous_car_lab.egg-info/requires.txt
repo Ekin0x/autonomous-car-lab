@@ -1,0 +1,10 @@
+numpy>=1.24.0
+scipy>=1.10.0
+opencv-python-headless>=4.8.0
+gymnasium>=0.29.1
+torch>=2.1.0
+stable-baselines3>=2.2.1
+onnx>=1.15.0
+onnxruntime>=1.16.0
+pygame>=2.5.2
+matplotlib>=3.7.0
