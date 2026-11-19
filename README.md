@@ -1,119 +1,135 @@
-# 🏎️ `autonomous-car-lab` — 2D Autonomous Racing & 1v1 Duel Benchmark (Control, Vision & RL)
+# 🏎️ `autonomous-car-lab` — Laboratoire Expérimental de Vision, Contrôle & Reinforcement Learning
 
-Plateforme modulaire en Python conçue pour développer, évaluer et comparer des algorithmes de **contrôle classique**, de **vision par ordinateur embarquée** et d'**apprentissage par renforcement (RL)** sur un simulateur de véhicule 2D **nerveux (avec gestion de la glisse / drift)**, doté d'un **mode course 1v1 (dépassement & collisions élastiques)** et **100% compatible Headless (Google Colab / serveurs sans serveur X)** comme en local.
+Infrastructure modulaire en Python et MATLAB/Simulink conçue pour implémenter, évaluer et comparer des algorithmes de **perception par vision**, de **commande optimale et filtrage (EKF/UKF, LQR, LTV-MPC, CBF)**, d'**Online RL** et d'**Offline RL / Imitation Learning** sur un simulateur de course 2D nerveux (avec gestion du drift et mode duel 1v1), **100% compatible Headless (Google Colab GPU T4)** comme en local.
+
+> **Philosophie du Laboratoire :**
+> - **Plomberie 100% opérationnelle** : simulateur physique avec drift (`src/env/`), générateur de pistes larges anti-intersection, mode duel 1v1, collecteurs de datasets `.npz` (images, masques sémantiques 4 classes, séquences temporelles, trajectoires avec Returns-To-Go), runners CLI, suite d'évaluation JSON/CSV et notebooks Colab.
+> - **Squelettes algorithmiques dédiés à Victor** : toutes les classes d'algorithmes disposent de leurs imports, attributs, docstrings mathématiques et signatures typées, avec `raise NotImplementedError("TODO: implémenter par Victor")` dans les méthodes clés à coder.
 
 ---
 
-## 📁 Arborescence du Projet
+## 📁 Arborescence Complète du Projet
 
 ```text
 autonomous-car-lab/
-├── pyproject.toml                 # Configuration du package installable (`pip install -e .`)
-├── requirements.txt               # Dépendances Python (NumPy, SciPy, OpenCV, Gymnasium, PyTorch, SB3, ONNX)
-├── README.md                      # Documentation et guide de démarrage
+├── pyproject.toml                           # Packaging Python (`pip install -e .`)
+├── requirements.txt                         # Dépendances Python
+├── README.md                                # Architecture & Carte des fichiers à implémenter
+├── matlab_simulink/                         # Pont Systèmes Embarqués EECS 461 (MATLAB/Simulink)
+│   ├── README_SIMULINK.md                   # Guide de modélisation (Ts, retards, quantification, anti-windup)
+│   ├── init_vehicle_params.m                # Paramètres véhicule et capteurs alignés avec physics.py
+│   └── create_simulink_skeleton.m           # Génération programmatique du modèle .slx (5 sous-systèmes)
 ├── notebooks/
-│   └── colab_runner.ipynb         # Notebook clé-en-main pour Google Colab (GPU, ONNX, RL, Duel 1v1 MP4)
+│   ├── colab_lab_starter.ipynb              # Starter Google Colab (GPU T4, Google Drive, Runners Vision/RL)
+│   └── colab_runner.ipynb                   # Démonstration du simulateur et du duel 1v1 en MP4
 ├── scripts/
-│   ├── play_manual.py             # Validation interactive : conduite clavier vs pilote Stanley Aggressive
-│   └── race_arena.py              # Arène de Course 1v1 : Duel temps réel (Humain vs IA ou IA vs IA)
+│   ├── play_manual.py                       # Conduite interactive Clavier vs Stanley Aggressive
+│   ├── race_arena.py                        # Arène de duel 1v1 en direct (P1/P2, écarts, double caméra 64x64)
+│   └── eval_suite.py                        # Suite d'évaluation comparative multi-critères (export JSON/CSV)
 └── src/
     ├── __init__.py
-    ├── env/
-    │   ├── __init__.py
-    │   ├── physics.py             # Modèle bicyclette nerveux EECS 461+ avec dynamique de glisse / drift contrôlé
-    │   ├── track.py               # Circuits F1/Rallye (hairpins, chicanes, difficulty, anti auto-intersection)
-    │   ├── car_env.py             # Environnement Gymnasium (Solo 7D ou Duel 1v1 11D + rendu rival caméra 64x64)
-    │   └── wrappers.py            # VisualPerturbationWrapper (occlusions + FIFO) & RandomShiftWrapper (DrQ-v2)
+    ├── env/                                 # [OPÉRATIONNEL] Moteur Physique, Pistes Larges & Gymnasium 1v1
+    │   ├── physics.py                       # Modèle bicyclette dynamique avec glisse / drift contrôlé
+    │   ├── track.py                         # Circuits F1/Rallye larges (13.5m-16m) sans auto-intersection
+    │   ├── car_env.py                       # Environnement Gymnasium Dict("image": 64x64x3, "state": 7D/11D)
+    │   └── wrappers.py                      # VisualPerturbationWrapper & RandomShiftWrapper
     ├── controllers/
-    │   ├── __init__.py
-    │   └── stanley.py             # Contrôleur Stanley ("Aggressive" : freinage tardif, relance & dépassement 1v1)
-    ├── vision/
-    │   ├── __init__.py
-    │   ├── state_estimator.py     # CNN PyTorch (3,64,64) -> [lat_err, head_err, curv_1] + collecte Stanley
-    │   └── export_onnx.py         # Export ONNX FP32, quantization dynamique INT8 et benchmark CPU (ms/frame)
+    │   └── stanley.py                       # [OPÉRATIONNEL] Baseline Stanley Aggressive avec dépassement 1v1
+    ├── vision/                              # [VOLET 1 : VISION & PERCEPTION]
+    │   ├── base.py                          # [Plomberie] BaseVisionModel (save, load, preprocess, count_params)
+    │   ├── dataset_utils.py                 # [Plomberie] Collecte images + masques sémantiques 4 classes (.npz)
+    │   ├── train_vision.py                  # [Plomberie] Runner CLI unifié (--model <arch>)
+    │   ├── resnet_coordconv.py              # [TODO Victor] ResNet-Mini + CoordConv2d
+    │   ├── mobilenet_v3_small.py            # [TODO Victor] MobileNetV3-Small (Inverted Residuals + SE)
+    │   ├── tiny_vit.py                      # [TODO Victor] TinyViT (PatchEmbedding + TransformerEncoder)
+    │   ├── mini_unet.py                     # [TODO Victor] Mini U-Net (Segmentation sémantique 4 classes)
+    │   ├── spatio_temporal.py               # [TODO Victor] ConvLSTMCell + SpatioTemporalVisionModel
+    │   ├── vq_vae.py                        # [TODO Victor] VectorQuantizer (STE) + VQVAE
+    │   ├── state_estimator.py               # Baseline CNN légère de référence
+    │   └── export_onnx.py                   # [Plomberie] Export ONNX FP32, quantization INT8 & benchmark CPU
+    ├── control/                             # [VOLET 3 : CONTRÔLE, ESTIMATION & SÉCURITÉ]
+    │   ├── kalman_filters.py                # [TODO Victor] ExtendedKalmanFilter (EKF) & UnscentedKalmanFilter (UKF)
+    │   ├── optimal_control.py               # [TODO Victor] LQRController (DARE) & LTVMPCController (Horizon glissant)
+    │   └── residual_cbf.py                  # [TODO Victor] ControlBarrierFunctionFilter (CBF) & ResidualCBFController
     └── rl/
-        ├── __init__.py
-        └── train_rl.py            # Entraînement PPO / SAC (modes "state", "image", "image_drq", "--opponent")
+        ├── train_rl.py                      # Baseline Stable-Baselines3
+        ├── online/                          # [VOLET 2 : ONLINE RL]
+        │   ├── train_online.py              # [Plomberie] Runner CLI unifié (--algo <algo>)
+        │   ├── rainbow_from_scratch.py      # [TODO Victor] ReplayBuffer, PER, QNetwork, DuelingQNetwork, RainbowLiteAgent
+        │   ├── continuous_algos.py          # [TODO Victor] PPOAgent, TD3Agent, SACAgent (+ ContinuousReplayBuffer fourni)
+        │   ├── droq_crossq.py               # [TODO Victor] DroQCritic/Agent (Dropout+LayerNorm) & CrossQCritic/Agent (BatchRenorm)
+        │   ├── self_play.py                 # [TODO Victor] SelfPlayTrainer (+ OpponentPool fourni)
+        │   ├── visual_rl/
+        │   │   ├── drq_v2.py                # [TODO Victor] RandomShiftsAug, DrQv2Encoder, DrQv2Agent
+        │   │   ├── curl.py                  # [TODO Victor] CURLEncoder, CURLHead, CURLSACAgent (InfoNCE)
+        │   │   └── impala_spatial_softmax.py# [TODO Victor] ImpalaResidualBlock, SpatialSoftmax, ImpalaSpatialSoftmaxEncoder
+        │   └── model_based/
+        │       ├── mini_dreamer.py          # [TODO Victor] RSSM, WorldModel, DreamerBehavior, MiniDreamerAgent
+        │       └── td_mpc2.py               # [TODO Victor] TOLDModel, MPPIPlanner, TDMPC2Agent
+        └── offline/                         # [VOLET 4 : IMITATION & OFFLINE RL]
+            ├── dataset.py                   # [Plomberie] Collecte trajectoires .npz + Datasets (Transition, Sequence, ActionChunk)
+            ├── train_offline.py             # [Plomberie] Runner CLI unifié (--algo <algo>)
+            ├── dagger.py                    # [TODO Victor] ImitationPolicyNetwork & DAggerTrainer
+            ├── decision_transformer.py      # [TODO Victor] DecisionTransformer (Causal GPT sur RTG, s, a)
+            ├── iql_cql.py                   # [TODO Victor] expectile_loss, ValueNetwork, IQLAgent, CQLAgent
+            └── diffusion_policy.py          # [TODO Victor] SinusoidalPosEmb, ConditionalNoisePredictor1D, DiffusionPolicyAgent
 ```
 
 ---
 
-## ⚙️ Caractéristiques Techniques
+## 🗺️ Carte des Fichiers et Méthodes à Implémenter par Victor
 
-1. **Physique "Nerveuse" & Dynamique de Drift Contrôlé (`src/env/physics.py`) :**
-   - Accélération franche ($a_{\max} = 14.0\text{ m/s}^2$), freinage mordant ($19.5\text{ m/s}^2$), vitesse de pointe élevée ($36.0\text{ m/s} \approx 130\text{ km/h}$) et direction ultra-réactive ($\delta_{\max} = 0.62\text{ rad}$).
-   - **Gestion de la glisse (Survireur & Contre-braquage)** : lorsque l'accélération centripète approche ou dépasse la limite d'adhérence ($\mu g$) ou lors d'un freinage appuyé en appui (*trail-braking*), le train arrière développe un angle de dérive progressif récupérable par contre-braquage.
-   - Expose `is_drifting: bool` et `slip_ratio: float` dans `VehicleState` avec dépôt de traces de gomme et fumée sur l'asphalte.
-2. **Circuits F1 / Rallye Techniques sans Auto-Intersection (`src/env/track.py`) :**
-   - Paramètre `difficulty` (`"easy"`, `"medium"`, `"hard"`, `"mixed"`) combinant de longues lignes droites rapides, des épingles serrées (*hairpins*) et des chicanes rapides.
-   - Vérification matricielle stricte d'absence d'auto-intersection avec marge de sécurité inter-brins $\ge 2.35 \times \text{track\_width}$.
-3. **Mode Course 1v1 & Dépassement (`src/env/car_env.py` & `scripts/race_arena.py`) :**
-   - Option `enable_opponent: bool = False` (par défaut `False` pour une rétrocompatibilité 100%).
-   - Lorsque `enable_opponent=True` :
-     - Ajoute une voiture rivale (Bleu/Or) face à la voiture joueur (Rouge) avec **collisions élastiques légères 2D** (frottement/rebond roue-contre-roue sans blocage).
-     - Enrichit le vecteur `"state"` avec `[opp_rel_x, opp_rel_y, opp_rel_vx, opp_rel_vy]` dans le repère local de la voiture (dimension 11 au lieu de 7).
-     - Rend la voiture rivale et ses dérives visibles dans la caméra égocentrique `64x64`.
-4. **Contrôleur Stanley "Aggressive" & Récompense Course (`src/controllers/stanley.py`) :**
-   - Freinage tardif basé sur la courbure lointaine `curvature_ahead_3`, relance plein gaz dès la sortie de virage, contre-braquage stabilisateur sur `yaw_rate`, et **décalage latéral automatique de dépassement** lorsqu'un rival plus lent est détecté devant.
+### 1. Vision & Perception (`src/vision/`)
+| Fichier | Classes | Méthodes à compléter (`TODO: implémenter par Victor`) |Commandes de test |
+| :--- | :--- | :--- | :--- |
+| `src/vision/resnet_coordconv.py` | `CoordConv2d`, `ResidualBlock`, `ResNetCoordConv` | `add_coord_channels`, `forward`, `compute_loss` | `python -m src.vision.train_vision --model resnet_coordconv` |
+| `src/vision/mobilenet_v3_small.py` | `SqueezeExcitation`, `InvertedResidualBlock`, `MobileNetV3Small` | `forward`, `compute_loss` | `python -m src.vision.train_vision --model mobilenet_v3` |
+| `src/vision/tiny_vit.py` | `PatchEmbedding`, `TinyViT` | `forward`, `compute_loss` | `python -m src.vision.train_vision --model tiny_vit` |
+| `src/vision/mini_unet.py` | `DoubleConv`, `DownBlock`, `UpBlock`, `MiniUNet` | `forward`, `predict_mask`, `compute_loss` | `python -m src.vision.train_vision --model mini_unet` |
+| `src/vision/spatio_temporal.py` | `ConvLSTMCell`, `SpatioTemporalVisionModel` | `forward`, `compute_loss` | `python -m src.vision.train_vision --model spatio_temporal` |
+| `src/vision/vq_vae.py` | `VectorQuantizer`, `VQVAE` | `encode`, `decode`, `forward`, `compute_loss` | `python -m src.vision.train_vision --model vq_vae` |
+
+### 2. Online RL (`src/rl/online/`)
+| Fichier | Classes | Méthodes à compléter (`TODO: implémenter par Victor`) | Commandes de test |
+| :--- | :--- | :--- | :--- |
+| `src/rl/online/rainbow_from_scratch.py` | `ReplayBuffer`, `PrioritizedReplayBuffer`, `QNetwork`, `DuelingQNetwork`, `RainbowLiteAgent` | `add`, `sample`, `update_priorities`, `forward`, `select_action`, `compute_td_loss`, `update` | `python -m src.rl.online.train_online --algo rainbow_lite` |
+| `src/rl/online/continuous_algos.py` | `ActorCriticMLP`, `PPOAgent`, `DeterministicActor`, `TwinQCritic`, `TD3Agent`, `SquashedGaussianActor`, `SACAgent` | `forward`, `evaluate_actions`, `sample`, `select_action`, `compute_gae`, `update` | `python -m src.rl.online.train_online --algo sac` |
+| `src/rl/online/droq_crossq.py` | `DroQCritic`, `DroQAgent`, `BatchRenorm1d`, `CrossQCritic`, `CrossQAgent` | `forward`, `forward_joint`, `select_action`, `update` | `python -m src.rl.online.train_online --algo crossq` |
+| `src/rl/online/visual_rl/drq_v2.py` | `RandomShiftsAug`, `DrQv2Encoder`, `DrQv2Agent` | `forward`, `select_action`, `update` | `python -m src.rl.online.train_online --algo drq_v2` |
+| `src/rl/online/visual_rl/curl.py` | `CURLEncoder`, `CURLHead`, `CURLSACAgent` | `forward`, `compute_logits`, `compute_infonce_loss`, `update_momentum_encoder`, `select_action`, `update` | `python -m src.rl.online.train_online --algo curl` |
+| `src/rl/online/visual_rl/impala_spatial_softmax.py` | `ImpalaResidualBlock`, `SpatialSoftmax`, `ImpalaSpatialSoftmaxEncoder` | `forward` | Utilisable comme backbone visuel dans PPO/SAC/DrQ |
+| `src/rl/online/model_based/mini_dreamer.py` | `RSSM`, `WorldModel`, `DreamerBehavior`, `MiniDreamerAgent` | `imagine_step`, `observe_step`, `compute_world_model_loss`, `imagine_trajectories`, `compute_actor_critic_loss`, `select_action`, `update` | `python -m src.rl.online.train_online --algo mini_dreamer` |
+| `src/rl/online/model_based/td_mpc2.py` | `TOLDModel`, `MPPIPlanner`, `TDMPC2Agent` | `encode`, `next_latent`, `reward`, `policy_prior`, `q_value`, `plan`, `select_action`, `update` | `python -m src.rl.online.train_online --algo td_mpc2` |
+| `src/rl/online/self_play.py` | `OpponentPool`, `SelfPlayTrainer` | `sample_opponent`, `update_elo`, `should_promote_to_pool`, `run_self_play_episode` | `python -m src.rl.online.train_online --algo self_play` |
+
+### 3. Contrôle, Estimation & Embarqué (`src/control/` & `matlab_simulink/`)
+| Fichier | Classes / Scripts | Méthodes à compléter (`TODO: implémenter par Victor`) |
+| :--- | :--- | :--- |
+| `src/control/kalman_filters.py` | `ExtendedKalmanFilter`, `UnscentedKalmanFilter` | `state_transition_f`, `jacobian_F`, `measurement_h`, `jacobian_H`, `compute_weights`, `generate_sigma_points`, `unscented_transform`, `predict`, `update` |
+| `src/control/optimal_control.py` | `LQRController`, `LTVMPCController` | `linearize_error_dynamics`, `solve_dare`, `build_qp_matrices`, `solve_mpc`, `compute_action`, `predict` |
+| `src/control/residual_cbf.py` | `ControlBarrierFunctionFilter`, `ResidualCBFController` | `barrier_h_track`, `barrier_h_opponent`, `lie_derivatives`, `filter_action`, `compute_residual_action`, `act`, `predict` |
+| `matlab_simulink/create_simulink_skeleton.m` | `autonomous_car_eecs461_skeleton.slx` | Compléter les sous-systèmes `Plant_Bicycle`, `Embedded_Sensors`, `Estimator_EKF`, `Controller_LQR_MPC`, `Safety_Filter_CBF` |
+
+### 4. Imitation & Offline RL (`src/rl/offline/`)
+| Fichier | Classes | Méthodes à compléter (`TODO: implémenter par Victor`) | Commandes de test |
+| :--- | :--- | :--- | :--- |
+| `src/rl/offline/dagger.py` | `ImitationPolicyNetwork`, `DAggerTrainer` | `forward`, `compute_beta`, `collect_and_query_expert`, `train_policy_epoch`, `select_action` | `python -m src.rl.offline.train_offline --algo dagger` |
+| `src/rl/offline/decision_transformer.py` | `DecisionTransformer` | `forward`, `compute_loss`, `get_action` | `python -m src.rl.offline.train_offline --algo dt` |
+| `src/rl/offline/iql_cql.py` | `ValueNetwork`, `IQLAgent`, `CQLAgent` | `expectile_loss`, `forward`, `update_v`, `update_q`, `update_actor_awr`, `compute_cql_penalty`, `update`, `select_action` | `python -m src.rl.offline.train_offline --algo iql` |
+| `src/rl/offline/diffusion_policy.py` | `SinusoidalPosEmb`, `ConditionalNoisePredictor1D`, `DiffusionPolicyAgent` | `forward`, `forward_diffusion_sample`, `compute_loss`, `sample_action_chunk`, `select_action` | `python -m src.rl.offline.train_offline --algo diffusion` |
 
 ---
 
-## 🚀 Installation & Commandes d'Exécution
+## 🚀 Commandes de Plomberie & Évaluation
 
-### 1. Installation
 ```bash
-python -m venv .venv
-# Sur Windows (PowerShell) :
-.venv\Scripts\Activate.ps1
-# Sur Linux / macOS :
-# source .venv/bin/activate
+# 1. Collecter les datasets Vision (.npz avec masques sémantiques) et Offline RL (.npz avec RTG)
+python -c "from src.vision.dataset_utils import collect_vision_dataset; collect_vision_dataset(num_samples=2000)"
+python -c "from src.rl.offline.dataset import collect_offline_trajectories; collect_offline_trajectories(num_steps=5000)"
 
-pip install -r requirements.txt
-pip install -e .
-```
-
-### 2. Lancer l'Arène de Course 1v1 (`scripts/race_arena.py`)
-```bash
-# Duel IA vs IA : Stanley Aggressive (Voiture 1 Rouge) vs Stanley Standard (Voiture 2 Bleue) sur circuit difficile
+# 2. Lancer l'arène de duel 1v1 en local
 python scripts/race_arena.py --p1 stanley --p2 stanley_standard --difficulty hard
 
-# Duel Pilote Humain (Clavier) contre Stanley Aggressive
-python scripts/race_arena.py --p1 human --p2 stanley --difficulty medium
-
-# Duel Modèle RL entraîné (.zip) contre Stanley Aggressive
-python scripts/race_arena.py --p1 rl --p1-model checkpoints/rl/ppo_state_hard_1v1.zip --p2 stanley --difficulty hard
-
-# Exécution Headless + Génération d'une vidéo MP4 du duel 1v1 (idéal sur serveur / Colab)
-python scripts/race_arena.py --p1 stanley --p2 stanley_standard --difficulty hard --headless-steps 400 --record-mp4 videos/duel_1v1.mp4
-```
-- **Touches dans `race_arena.py`** :
-  - `TAB` ou clic sur le bouton orange : Prendre/rendre le volant de la Voiture 1 (Humain $\leftrightarrow$ IA).
-  - `R` ou clic sur le bouton vert : Générer un nouveau circuit à la volée.
-  - `D` : Changer la difficulté du circuit (`easy` $\rightarrow$ `medium` $\rightarrow$ `hard` $\rightarrow$ `mixed`).
-
-### 3. Validation Interactive Solo ou avec Rival (`scripts/play_manual.py`)
-```bash
-# Sur circuit technique 'hard' :
-python scripts/play_manual.py --difficulty hard
-
-# Avec une voiture rivale sur la piste :
-python scripts/play_manual.py --difficulty hard --opponent
-```
-
-### 4. Entraîner un Agent RL (Solo ou Dépassement 1v1)
-```bash
-# Entraînement PPO sur circuit 'hard' en mode solo (vecteur state 7D) :
-python -m src.rl.train_rl --algo ppo --mode state --difficulty hard --timesteps 50000
-
-# Entraînement PPO au dépassement 1v1 (vecteur state 11D incluant le rival) :
-python -m src.rl.train_rl --algo ppo --mode state --difficulty hard --opponent --timesteps 80000
-
-# Entraînement End-to-End sur caméra 64x64 avec RandomShiftWrapper (DrQ-v2) :
-python -m src.rl.train_rl --algo sac --mode image_drq --difficulty mixed --opponent --timesteps 100000
-```
-
-### 5. Vision Embarquée (CNN PyTorch + Export ONNX INT8)
-```bash
-python -m src.vision.state_estimator --samples 4000 --epochs 15
-python -m src.vision.export_onnx --checkpoint checkpoints/state_estimator.pt --runs 500
+# 3. Lancer la suite d'évaluation comparative (exporte results/eval_summary.json et .csv)
+python scripts/eval_suite.py --agents stanley_aggressive stanley_standard --difficulty hard --episodes 3
 ```

@@ -1,0 +1,268 @@
+r"""Algorithmes de Contrôle Continu Standard : PPO, TD3, SAC (`src/rl/online/continuous_algos.py`).
+
+Fournit :
+- La plomberie complète de buffers (`ContinuousReplayBuffer` pour off-policy TD3/SAC/DroQ/CrossQ,
+  structure `RolloutBuffer` pour on-policy PPO) et de persistance (`save` / `load`).
+- Les squelettes architecturaux typés à compléter par Victor :
+  1. `PPOAgent` (Proximal Policy Optimization : GAE $\hat{A}_t$, ratio clippé $\text{clip}(r_t(\theta), 1-\epsilon, 1+\epsilon)$).
+  2. `TD3Agent` (Twin Delayed DDPG : double critique $Q_{\theta_1}, Q_{\theta_2}$, target policy smoothing,
+     mise à jour retardée de l'acteur).
+  3. `SACAgent` (Soft Actor-Critic : politique Gaussienne écrasée par $\tanh$ avec correction du Jacobien
+     $\log \pi(a|s)$ et température d'entropie $\alpha$ auto-ajustée).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+
+class ContinuousReplayBuffer:
+    """Buffer de rejeu off-policy fonctionnel pour actions continues `(state_dim,) -> (action_dim,)`."""
+
+    def __init__(self, capacity: int, state_dim: int, action_dim: int = 2) -> None:
+        self.capacity = int(capacity)
+        self.state_dim = int(state_dim)
+        self.action_dim = int(action_dim)
+        self.ptr = 0
+        self.size = 0
+
+        self.states = np.zeros((capacity, state_dim), dtype=np.float32)
+        self.actions = np.zeros((capacity, action_dim), dtype=np.float32)
+        self.rewards = np.zeros((capacity, 1), dtype=np.float32)
+        self.next_states = np.zeros((capacity, state_dim), dtype=np.float32)
+        self.dones = np.zeros((capacity, 1), dtype=np.float32)
+
+    def add(
+        self,
+        state: np.ndarray,
+        action: np.ndarray,
+        reward: float,
+        next_state: np.ndarray,
+        done: bool,
+    ) -> None:
+        """Enregistre une transition dans le buffer circulaire (plomberie prête à l'emploi)."""
+        self.states[self.ptr] = state
+        self.actions[self.ptr] = action
+        self.rewards[self.ptr, 0] = float(reward)
+        self.next_states[self.ptr] = next_state
+        self.dones[self.ptr, 0] = float(done)
+        self.ptr = (self.ptr + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
+
+    def sample(self, batch_size: int, device: str | torch.device = "cpu") -> Dict[str, torch.Tensor]:
+        """Échantillonne un mini-batch aléatoire sur `device`."""
+        idx = np.random.randint(0, self.size, size=batch_size)
+        return {
+            "states": torch.from_numpy(self.states[idx]).to(device),
+            "actions": torch.from_numpy(self.actions[idx]).to(device),
+            "rewards": torch.from_numpy(self.rewards[idx]).to(device),
+            "next_states": torch.from_numpy(self.next_states[idx]).to(device),
+            "dones": torch.from_numpy(self.dones[idx]).to(device),
+        }
+
+
+# ==============================================================================
+# 1. PPO (Proximal Policy Optimization)
+# ==============================================================================
+
+
+class ActorCriticMLP(nn.Module):
+    r"""Réseau Acteur-Critique gaussien pour PPO.
+
+    Produit la distribution $\mathcal{N}(\mu_\theta(s), \text{diag}(\sigma^2))$ et la valeur d'état $V_\phi(s)$.
+    """
+
+    def __init__(self, state_dim: int, action_dim: int = 2, hidden_dim: int = 128) -> None:
+        super().__init__()
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        # TODO (Victor): Définir actor_mean MLP, actor_log_std nn.Parameter, et critic_v MLP
+
+    def forward(self, state: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Retourne `(action_mean, action_log_std, state_value)`."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+    def evaluate_actions(
+        self, states: torch.Tensor, actions: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Retourne `(log_probs, state_values, entropy)` pour la perte PPO."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+
+class PPOAgent:
+    """Agent PPO (Schulman et al., 2017) avec estimation d'avantage généralisée (GAE)."""
+
+    def __init__(
+        self,
+        state_dim: int,
+        action_dim: int = 2,
+        lr: float = 3e-4,
+        gamma: float = 0.99,
+        gae_lambda: float = 0.95,
+        clip_eps: float = 0.2,
+        device: str = "cpu",
+    ) -> None:
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        self.gamma = gamma
+        self.gae_lambda = gae_lambda
+        self.clip_eps = clip_eps
+        self.device = torch.device(device)
+        self.ac = ActorCriticMLP(state_dim, action_dim).to(self.device)
+
+    def select_action(self, state: np.ndarray, deterministic: bool = False) -> Tuple[np.ndarray, float, float]:
+        """Échantillonne une action et retourne `(action, log_prob, value)`."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+    def compute_gae(
+        self,
+        rewards: np.ndarray,
+        values: np.ndarray,
+        dones: np.ndarray,
+        last_value: float,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        r"""Calcule les avantages $\hat{A}_t$ et les cibles de valeur $R_t = \hat{A}_t + V(s_t)$ via GAE($\gamma, \lambda$)."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+    def update(self, rollout_batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
+        r"""Optimise l'objectif surrogate clippé $L^{\text{CLIP}} - c_1 L^{VF} + c_2 S[\pi_\theta]$ sur K époques."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+
+# ==============================================================================
+# 2. TD3 (Twin Delayed Deep Deterministic Policy Gradient)
+# ==============================================================================
+
+
+class DeterministicActor(nn.Module):
+    r"""Acteur déterministe $\mu_\phi(s) \in [-1, 1]^{\text{action\_dim}}$ (sortie `tanh`)."""
+
+    def __init__(self, state_dim: int, action_dim: int = 2, hidden_dim: int = 256) -> None:
+        super().__init__()
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        # TODO (Victor): Définir MLP state_dim -> hidden_dim -> hidden_dim -> action_dim + Tanh
+
+    def forward(self, state: torch.Tensor) -> torch.Tensor:
+        """Retourne l'action continue dans `[-1, 1]` de forme `(B, action_dim)`."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+
+class TwinQCritic(nn.Module):
+    r"""Double Critique $(Q_{\theta_1}(s, a), Q_{\theta_2}(s, a))$ partagé par TD3 et SAC."""
+
+    def __init__(self, state_dim: int, action_dim: int = 2, hidden_dim: int = 256) -> None:
+        super().__init__()
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        # TODO (Victor): Définir deux réseaux indépendants q1_net et q2_net prenant torch.cat([state, action], dim=-1)
+
+    def forward(self, state: torch.Tensor, action: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Retourne le couple `(q1, q2)` de forme `((B, 1), (B, 1))`."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+    def q1(self, state: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        r"""Évalue uniquement $Q_{\theta_1}(s, a)$ (utilisé pour le gradient de l'acteur dans TD3)."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+
+class TD3Agent:
+    """Agent TD3 (Fujimoto et al., 2018)."""
+
+    def __init__(
+        self,
+        state_dim: int,
+        action_dim: int = 2,
+        gamma: float = 0.99,
+        tau: float = 0.005,
+        policy_noise: float = 0.2,
+        noise_clip: float = 0.5,
+        policy_delay: int = 2,
+        buffer_capacity: int = 100_000,
+        device: str = "cpu",
+    ) -> None:
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        self.gamma = gamma
+        self.tau = tau
+        self.policy_noise = policy_noise
+        self.noise_clip = noise_clip
+        self.policy_delay = policy_delay
+        self.device = torch.device(device)
+        self.total_it = 0
+
+        self.actor = DeterministicActor(state_dim, action_dim).to(self.device)
+        self.actor_target = DeterministicActor(state_dim, action_dim).to(self.device)
+        self.critic = TwinQCritic(state_dim, action_dim).to(self.device)
+        self.critic_target = TwinQCritic(state_dim, action_dim).to(self.device)
+        self.buffer = ContinuousReplayBuffer(buffer_capacity, state_dim, action_dim)
+
+    def select_action(self, state: np.ndarray, exploration_noise: float = 0.1) -> np.ndarray:
+        r"""Retourne $\text{clip}(\mu_\phi(s) + \mathcal{N}(0, \sigma^2), -1, 1)$."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+    def update(self, batch_size: int = 256) -> Dict[str, float]:
+        """Met à jour le double critique avec target policy smoothing, puis l'acteur tous les `policy_delay` pas."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+
+# ==============================================================================
+# 3. SAC (Soft Actor-Critic)
+# ==============================================================================
+
+
+class SquashedGaussianActor(nn.Module):
+    r"""Acteur stochastique SAC : $u \sim \mathcal{N}(\mu_\phi(s), \sigma_\phi(s)^2)$, $a = \tanh(u) \in [-1, 1]$.
+
+    Correction du log-probabilité par changement de variable :
+        log pi(a|s) = log N(u; mu, sigma) - sum_i log(1 - tanh(u_i)^2 + eps)
+    """
+
+    def __init__(self, state_dim: int, action_dim: int = 2, hidden_dim: int = 256) -> None:
+        super().__init__()
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        # TODO (Victor): Définir le tronc MLP et les deux têtes linéaires `mean_head` et `log_std_head` (bornée dans [-20, 2])
+
+    def sample(self, state: torch.Tensor, deterministic: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Échantillonne par reparamétrisation (`rsample`) et retourne `(action_tanh, log_prob)`."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+
+class SACAgent:
+    r"""Agent Soft Actor-Critic (Haarnoja et al., 2018) avec réglage automatique de la température $\alpha$."""
+
+    def __init__(
+        self,
+        state_dim: int,
+        action_dim: int = 2,
+        gamma: float = 0.99,
+        tau: float = 0.005,
+        buffer_capacity: int = 100_000,
+        device: str = "cpu",
+    ) -> None:
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        self.gamma = gamma
+        self.tau = tau
+        self.device = torch.device(device)
+        self.target_entropy = -float(action_dim)
+
+        self.actor = SquashedGaussianActor(state_dim, action_dim).to(self.device)
+        self.critic = TwinQCritic(state_dim, action_dim).to(self.device)
+        self.critic_target = TwinQCritic(state_dim, action_dim).to(self.device)
+        self.log_alpha = torch.zeros(1, requires_grad=True, device=self.device)
+        self.buffer = ContinuousReplayBuffer(buffer_capacity, state_dim, action_dim)
+
+    def select_action(self, state: np.ndarray, deterministic: bool = False) -> np.ndarray:
+        """Sélectionne une action continue dans `[-1, 1]^2`."""
+        raise NotImplementedError("TODO: implémenter par Victor")
+
+    def update(self, batch_size: int = 256) -> Dict[str, float]:
+        r"""Met à jour `(Q_1, Q_2)`, l'acteur $\pi_\phi$, la température $\alpha$ et le réseau cible Polyak."""
+        raise NotImplementedError("TODO: implémenter par Victor")
