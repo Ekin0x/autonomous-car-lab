@@ -50,18 +50,27 @@ class CoordConv2d(nn.Module):
 
     def add_coord_channels(self, x: torch.Tensor) -> torch.Tensor:
         """Génère et concatène les grilles `x_grid` et `y_grid` normalisées dans `[-1, 1]`.
-
+        
         Args:
             x: Tensor `(B, C, H, W)`
 
         Returns:
             Tensor `(B, C + 2, H, W)`
         """
-        raise NotImplementedError("TODO: implémenter par Victor")
+        B, C, H, W = x.shape
+        x_grid = torch.linspace(-1, 1, W, device=x.device)
+        y_grid = torch.linspace(-1, 1, H, device=x.device)
+
+        y_grid, x_grid = torch.meshgrid(x_grid, y_grid, indexing="ij")  # (H, W)
+        x_coord = x_grid.unsqueeze(0).unsqueeze(0).expand(B, 1, H, W)  # (B, 1, H, W)
+        y_coord = y_grid.unsqueeze(0).unsqueeze(0).expand(B, 1, H, W)  # (B, 1, H, W)
+
+        return torch.cat([x, x_coord, y_coord], dim=1)  # (B, C + 2, H, W)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Passe avant de la couche CoordConv2d."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        x_with_coords = self.add_coord_channels(x)
+        return self.conv(x_with_coords)
 
 
 class ResidualBlock(nn.Module):
@@ -72,11 +81,26 @@ class ResidualBlock(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.stride = stride
-        # TODO (Victor): Définir conv1, bn1, conv2, bn2 et la branche shortcut si besoin
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.ReLU = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(out_channels)
+
+        self.shortcut = nn.Sequential()
+        if stride != 1 or in_channels != out_channels:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_channels, out_channels, kernel_size=1, stride=stride, bias=False),
+                nn.BatchNorm2d(out_channels),
+            )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Calcule `ReLU(F(x) + shortcut(x))`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        out = self.ReLU(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        out = out + self.shortcut(x)
+        out = self.ReLU(out)
+        return out
 
 
 class ResNetCoordConv(BaseVisionModel):
@@ -90,12 +114,25 @@ class ResNetCoordConv(BaseVisionModel):
 
     def __init__(self, state_dim: int = 3) -> None:
         super().__init__(model_name="resnet_coordconv", state_dim=state_dim)
-        # TODO (Victor): Instancier CoordConv2d initial + empilement de ResidualBlocks + tête MLP
+        self.coordconv = CoordConv2d(3, 64, kernel_size=3, stride=1, padding=1) #entrée de l'image 3 canaux
+        self.residual_blocks = nn.Sequential(
+            ResidualBlock(64, 128, stride=2),
+            ResidualBlock(128, 256, stride=2),
+        )
+        self.fc = nn.Linear(256, state_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Passe avant `(B, 3, 64, 64) -> (B, state_dim)`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        x = self.coordconv(x)
+        x = self.residual_blocks(x)
+        x = F.adaptive_avg_pool2d(x, (1, 1))  # (B, 256, 1, 1)
+        x = torch.flatten(x, 1)  # (B, 256)
+        pred_state = self.fc(x)  # (B, state_dim)
+        return pred_state
 
     def compute_loss(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """Calcule la perte de régression (ex: SmoothL1Loss / MSE) entre `forward(image)` et `target_state`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        pred = self.forward(batch["image"])
+        target = batch["target_state"]
+        loss = F.smooth_l1_loss(pred, target)
+        return {"loss": loss}
