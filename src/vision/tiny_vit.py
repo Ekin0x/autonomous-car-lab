@@ -81,7 +81,6 @@ class TinyViT(BaseVisionModel):
             nn.LayerNorm(embed_dim),
             nn.Linear(embed_dim, state_dim)
         )
-        self._init_weights()
 
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
