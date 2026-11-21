@@ -32,12 +32,15 @@ class PatchEmbedding(nn.Module):
         self.patch_size = patch_size
         self.num_patches = (img_size // patch_size) ** 2
         self.embed_dim = embed_dim
-        # TODO (Victor): Définir la projection Conv2d(in_channels, embed_dim, kernel_size=patch_size, stride=patch_size)
+        self.projection = nn.Conv2d(in_channels, embed_dim, kernel_size=patch_size, stride=patch_size)
+        
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Transforme `(B, 3, 64, 64)` en `(B, num_patches, embed_dim)`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
-
+        x = self.projection(x)  # (B, embed_dim, H/patch_size, W/patch_size)
+        x = x.flatten(2)  # (B, embed_dim, num_patches)
+        x = x.transpose(1, 2)  # (B, num_patches, embed_dim)
+        return x
 
 class TinyViT(BaseVisionModel):
     """Vision Transformer compact pour l'estimation d'état sur images `64x64`.
@@ -63,12 +66,41 @@ class TinyViT(BaseVisionModel):
         self.embed_dim = embed_dim
         self.depth = depth
         self.num_heads = num_heads
-        # TODO (Victor): Initialiser PatchEmbedding, cls_token, pos_embed, nn.TransformerEncoder et la tête MLP
+        self.mlp_ratio = mlp_ratio
+        self.dropout = dropout
+        self.patch_embedding = PatchEmbedding(img_size=64, patch_size=patch_size, in_channels=3, embed_dim=embed_dim)
+        self.num_patches = self.patch_embedding.num_patches
+
+        self.cls_token = nn.Parameter(torch.zeros(1,1,embed_dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, 1 + self.num_patches, embed_dim))
+        self.transformer_encoder = nn.TransformerEncoder(
+            nn.TransformerEncoderLayer(d_model=embed_dim, nhead=num_heads, dim_feedforward=int(embed_dim * mlp_ratio), dropout=dropout, activation="gelu", batch_first=True),
+            num_layers=depth
+        )
+        self.mlp_head = nn.Sequential(
+            nn.LayerNorm(embed_dim),
+            nn.Linear(embed_dim, state_dim)
+        )
+        self._init_weights()
+
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Passe avant `(B, 3, 64, 64) -> (B, state_dim)` à partir de la représentation du token `[CLS]`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        x = self.patch_embedding(x)  # (B, num_patches, embed_dim)
+        cls_token = self.cls_token.expand(x.size(0), -1, -1)  # (B, 1, embed_dim)
+        x = torch.cat((cls_token, x), dim=1)  # (B, 1 + num_patches, embed_dim)
+        x = x + self.pos_embed  # (B, 1 + num_patches, embed_dim)
+        x = self.transformer_encoder(x)  # (B, 1 + num_patches, embed_dim)
+        cls_token_final = x[:,0]
+        pred_state = self.mlp_head(cls_token_final)  # (B, state_dim)
+        return pred_state
+        
+        
 
     def compute_loss(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """Calcule la perte de régression d'état sur un batch d'images."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        x = batch["image"]
+        target_state = batch["target_state"]
+        pred_state = self.forward(x)
+        loss = nn.functional.smooth_l1_loss(pred_state, target_state)
+        return {"loss": loss}
