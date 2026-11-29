@@ -83,11 +83,27 @@ class ReplayBuffer:
         done: bool,
     ) -> None:
         """Ajoute une transition au buffer circulaire."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        idx = self.ptr
+        self.states[idx] = state
+        self.actions[idx] = action
+        self.rewards[idx] = reward
+        self.next_states[idx] = next_state
+        self.dones[idx] = float(done)
+
+        self.ptr = (self.ptr + 1) % self.capacity #Buffer circulaire
+        self.size = min(self.size + 1, self.capacity)
+
 
     def sample(self, batch_size: int, device: str | torch.device = "cpu") -> Dict[str, torch.Tensor]:
         """Échantillonne uniformément un mini-batch de taille `batch_size`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        idxs = np.random.choices(self.size, k=batch_size)
+        return {
+            "states": torch.from_numpy(self.states[idxs]).to(device),
+            "actions": torch.from_numpy(self.actions[idxs]).to(device),
+            "rewards": torch.from_numpy(self.rewards[idxs]).to(device),
+            "next_states": torch.from_numpy(self.next_states[idxs]).to(device),
+            "dones": torch.from_numpy(self.dones[idxs]).to(device),
+        }
 
 
 class PrioritizedReplayBuffer(ReplayBuffer):
@@ -117,15 +133,32 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         done: bool,
     ) -> None:
         r"""Insère une transition avec la priorité maximale courante $\max_j p_j$."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        super().add(state, action, reward, next_state, done)
+        max_priority = self.priorities.max() if self.size > 0 else 1.0
+        self.priorities[(self.ptr - 1) % self.capacity] = max_priority
 
     def sample(self, batch_size: int, device: str | torch.device = "cpu") -> Dict[str, torch.Tensor]:
         r"""Échantillonne selon $P(i) = p_i^\alpha / \sum_k p_k^\alpha$ et retourne aussi `indices` et `weights`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        if self.size == 0:
+            raise ValueError("Le buffer est vide, impossible d'échantillonner.")
+        priorities = self.priorities[:self.size]
+        probs = priorities ** self.alpha
+        probs /= probs.sum()
+        idxs = np.random.choice(self.size, size=batch_size, p=probs)
+        return {
+            "states": torch.from_numpy(self.states[idxs]).to(device),
+            "actions": torch.from_numpy(self.actions[idxs]).to(device),
+            "rewards": torch.from_numpy(self.rewards[idxs]).to(device),
+            "next_states": torch.from_numpy(self.next_states[idxs]).to(device),
+            "dones": torch.from_numpy(self.dones[idxs]).to(device),
+            "indices": idxs,
+            "weights": np.power(self.size * probs[idxs], -self.beta),
+        }
 
     def update_priorities(self, indices: np.ndarray, td_errors: np.ndarray) -> None:
         r"""Met à jour les priorités $p_i \leftarrow (|\delta_i| + 10^{-6})$ des transitions échantillonnées."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        for idx, td_error in zip(indices, td_errors):
+            self.priorities[idx] = (abs(td_error) + 1e-6)
 
 
 class QNetwork(nn.Module):
@@ -137,10 +170,15 @@ class QNetwork(nn.Module):
         self.num_actions = num_actions
         self.hidden_dim = hidden_dim
         # TODO (Victor): Définir les couches MLP/CNN produisant (B, num_actions)
+        self.feature_layer = nn.Linear(state_dim, hidden_dim)
+        self.output_layer = nn.Linear(hidden_dim, num_actions)
 
     def forward(self, state: torch.Tensor) -> torch.Tensor:
-        """Retourne les valeurs d'action `q_values` de forme `(B, num_actions)`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        """Retourne les valeurs d'action `q_values` de forme `(B, num_actions)`.""" 
+        x = self.feature_layer(state)
+        x = torch.relu(x)
+        q_values = self.output_layer(x)
+        return q_values
 
 
 class DuelingQNetwork(nn.Module):
@@ -156,10 +194,18 @@ class DuelingQNetwork(nn.Module):
         self.num_actions = num_actions
         self.hidden_dim = hidden_dim
         # TODO (Victor): Définir le tronc commun `feature_layer`, la branche `value_stream` (1) et `advantage_stream` (num_actions)
+        self.feature_layer = nn.Linear(state_dim, hidden_dim)
+        self.value_stream = nn.Linear(hidden_dim, 1)
+        self.advantage_stream = nn.Linear(hidden_dim, num_actions)
 
     def forward(self, state: torch.Tensor) -> torch.Tensor:
         """Calcule `V(s) + A(s, a) - A(s, .).mean(dim=-1, keepdim=True)` de forme `(B, num_actions)`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        x = self.feature_layer(state)
+        x = torch.relu(x)
+        value = self.value_stream(x)  # (B, 1)
+        advantage = self.advantage_stream(x)  # (B, num_actions)
+        q_value = value + (advantage - advantage.mean(dim=-1, keepdim=True))  # (B, num_actions)
+        return q_value
 
 
 class RainbowLiteAgent:
@@ -195,11 +241,17 @@ class RainbowLiteAgent:
             if use_per
             else ReplayBuffer(buffer_capacity, (state_dim,))
         )
-        self.optimizer: torch.optim.Optimizer | None = None
+        self.optimizer = torch.optim.Adam(self.q_net.parameters(), lr=lr)
+        self.target_q_net.load_state_dict(self.q_net.state_dict())
 
     def select_action(self, state: np.ndarray, epsilon: float = 0.05) -> int:
         r"""Politique $\epsilon$-greedy : exploration uniforme avec prob $\epsilon$, sinon $\arg\max_a Q_\theta(s, a)$."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        if np.random.rand() < epsilon:
+            return np.random.randint(self.num_actions)
+        state_tensor = torch.from_numpy(state).unsqueeze(0).to(self.device)
+        with torch.no_grad():
+            q_values = self.q_net(state_tensor)
+            return q_values.argmax().item()
 
     def compute_td_loss(self, batch: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, np.ndarray]:
         """Calcule la perte TD (DQN ou Double DQN) pondérée par les poids IS si PER est actif.
@@ -210,11 +262,54 @@ class RainbowLiteAgent:
             a* = argmax_{a'} Q_{online}(s', a')
             y  = r + gamma * (1 - done) * Q_{target}(s', a*)
         """
-        raise NotImplementedError("TODO: implémenter par Victor")
+        states = batch["states"].to(self.device)
+        actions = batch["actions"].to(self.device)
+        rewards = batch["rewards"].to(self.device)
+        next_states = batch["next_states"].to(self.device)
+        dones = batch["dones"].to(self.device)
+
+        q_values = self.q_net(states).gather(1, actions.unsqueeze(1)).squeeze(1)
+
+        with torch.no_grad():
+            if self.double_dqn:
+                next_actions = self.q_net(next_states).argmax(dim=1, keepdim=True)
+                next_q_values = self.target_q_net(next_states).gather(1, next_actions).squeeze(1)
+            else:
+                next_q_values = self.target_q_net(next_states).max(dim=1).values
+
+        y = rewards + self.gamma * (1 - dones) * next_q_values
+
+        # Calcul de la perte TD
+        td_errors = y - q_values
+        loss = td_errors.pow(2).mean()
+
+        if self.use_per:
+            weights = torch.from_numpy(batch["weights"]).to(self.device)
+            weights = weights / weights.max()
+            loss = (weights * td_errors.pow(2)).mean()
+        
+
+        return loss, td_errors.detach().cpu().numpy()
+
 
     def update(self, batch_size: int = 64) -> Dict[str, float]:
         r"""Échantillonne un batch, met à jour `q_net`, les priorités PER et `target_q_net` (Polyak $\tau$)."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        batch = self.buffer.sample(batch_size, device=self.device)
+        loss, td_errors = self.compute_td_loss(batch)
+
+        self.optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.q_net.parameters(), max_norm=10.0)
+        self.optimizer.step()
+
+        if self.use_per:
+            self.buffer.update_priorities(batch["indices"], td_errors)
+
+        with torch.no_grad():
+            for param, target_param in zip(self.q_net.parameters(), self.target_q_net.parameters()):
+                target_param.data.copy_(self.tau * param.data + (1.0 - self.tau) * target_param.data)
+
+        return {"td_loss": loss.item()}
 
     def save(self, path: str | Path) -> Path:
         """Sauvegarde les poids du réseau Q et de sa cible."""
