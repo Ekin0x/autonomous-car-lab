@@ -21,7 +21,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import sys
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 import cv2
 import numpy as np
@@ -200,6 +200,7 @@ def run_race_arena(
     seed: int = 42,
     headless_steps: int = 0,
     record_mp4: str | None = None,
+    frame_callback: Callable[[np.ndarray, int], None] | None = None,
 ) -> Dict[str, Any]:
     """Exécute le duel 1v1 en mode interactif Pygame ou en mode Headless / Vidéo MP4."""
     env = AutonomousCarEnv(
@@ -236,7 +237,7 @@ def run_race_arena(
         prev_leader = 1 if (env.ego_total_s >= env.opp_total_s) else 2
         final_gap = 0.0
 
-        for _ in range(headless_steps):
+        for step_idx in range(headless_steps):
             a1 = p1_driver.act(ego_obs)
             a2 = p2_driver.act(opp_obs)
             ego_obs, opp_obs, _, _, term, trunc, info = env.step_duel(a1, a2)
@@ -255,6 +256,8 @@ def run_race_arena(
             frame, _ = compose_arena_dashboard(env, p1_driver, p2_driver, total_laps=laps)
             if writer is not None:
                 writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+            if frame_callback is not None:
+                frame_callback(frame, step_idx)
 
             if term or trunc:
                 ego_obs, _ = env.reset(options={"grid_start": True, "opponent_lead_m": 6.0})
