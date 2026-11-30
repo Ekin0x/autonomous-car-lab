@@ -72,6 +72,7 @@ def run_vision_training(
     lr: float = 1e-3,
     save_dir: str | Path = "checkpoints/vision",
     seed: int = 42,
+    resume: bool = False,
     on_epoch_end: Callable[[int, BaseVisionModel, Dict[str, Any]], None] | None = None,
 ) -> Dict[str, Any]:
     """Exécute le pipeline complet d'entraînement pour `model_type` et retourne l'historique détaillé."""
@@ -122,6 +123,11 @@ def run_vision_training(
     best_val_loss = float("inf")
     best_epoch = 1
     best_ckpt_path = out_dir / f"{model_type}_best.pt"
+
+    if resume and best_ckpt_path.exists():
+        meta = model.load(best_ckpt_path, device=device)
+        best_val_loss = float(meta.get("val_loss", float("inf")))
+        print(f"[TrainVision] 🔄 Reprise depuis : {best_ckpt_path} (best_val_loss={best_val_loss:.5f})")
 
     train_losses: List[float] = []
     val_losses: List[float] = []
@@ -244,6 +250,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--save-dir", type=str, default="checkpoints/vision")
+    parser.add_argument("--resume", action="store_true", help="Reprend l'entraînement depuis le meilleur checkpoint")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -256,6 +263,7 @@ def main() -> None:
         batch_size=args.batch_size,
         lr=args.lr,
         save_dir=args.save_dir,
+        resume=args.resume,
         seed=args.seed,
     )
 

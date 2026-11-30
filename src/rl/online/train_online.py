@@ -100,6 +100,8 @@ def run_online_training(
     save_dir: str | Path = "checkpoints/online_rl",
     save_root: str | Path = "checkpoints",
     seed: int = 42,
+    resume: bool = False,
+    resume_path: str | Path | None = None,
     callback_every_steps: int = 0,
     on_progress_callback: Callable[[int, Any, Dict[str, Any]], None] | None = None,
 ) -> Dict[str, Any]:
@@ -166,6 +168,24 @@ def run_online_training(
     ep_len = 0
     best_ep_reward = -float("inf")
     ep_idx = 0
+    eps_start = 1.0
+
+    # Reprise d'un entraînement existant si `resume=True`
+    if resume:
+        cand = Path(resume_path) if resume_path else (last_ckpt_path if last_ckpt_path.exists() else best_ckpt_path)
+        if cand.exists() and hasattr(agent, "load"):
+            agent.load(cand)
+            eps_start = 0.25  # Exploration modérée pour affiner sans casser les poids appris
+            prev_metrics_file = out_dir / f"{algo}_metrics.json"
+            if prev_metrics_file.exists():
+                try:
+                    prev_m = json.loads(prev_metrics_file.read_text(encoding="utf-8"))
+                    best_ep_reward = float(prev_m.get("best_ep_reward", -float("inf")))
+                except Exception:
+                    pass
+            print(f"[OnlineRL] 🔄 Reprise depuis : {cand} (eps_start={eps_start}, best_prev={best_ep_reward:+.1f})")
+        else:
+            print(f"[OnlineRL] ⚠️ Reprise demandée mais aucun checkpoint trouvé à {cand} — démarrage à zéro.")
 
     episode_rewards: List[float] = []
     episode_lengths: List[int] = []
@@ -173,7 +193,7 @@ def run_online_training(
     losses_log: List[float] = []
 
     for step in range(1, total_steps + 1):
-        eps = max(0.05, 1.0 - 0.95 * (step / max(1, int(0.65 * total_steps))))
+        eps = max(0.05, eps_start - (eps_start - 0.05) * (step / max(1, int(0.65 * total_steps))))
 
         if algo == "drq_v2":
             chw = np.transpose(obs["image"], (2, 0, 1))
@@ -304,6 +324,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=30_000)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--save-dir", type=str, default="checkpoints/online_rl")
+    parser.add_argument("--resume", action="store_true", help="Reprend l'entraînement depuis le dernier checkpoint")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -316,6 +337,7 @@ def main() -> None:
         total_steps=args.steps,
         batch_size=args.batch_size,
         save_dir=args.save_dir,
+        resume=args.resume,
         seed=args.seed,
     )
 
