@@ -146,3 +146,77 @@ class ImageOnlyWrapper(gym.ObservationWrapper[np.ndarray, np.ndarray, Dict[str, 
 
     def observation(self, observation: Dict[str, np.ndarray]) -> np.ndarray:
         return observation["image"]
+
+
+class VisionStateWrapper(gym.ObservationWrapper[Dict[str, np.ndarray], np.ndarray, Dict[str, np.ndarray]]):
+    """Connecte un modèle de Vision PyTorch à n'importe quel agent RL ou contrôleur.
+
+    À chaque pas, la caméra `obs["image"]` `(64, 64, 3)` est passée dans `vision_model` (figé,
+    sans gradient) et ses prédictions remplacent les états géométriques Oracle dans `obs["state"]` :
+    - Modèles 3D (`resnet_coordconv`, `tiny_vit`, `mobilenet_v3`, `state_estimator`) :
+      remplacent `[lateral_error, heading_error, curvature_ahead_1]` (indices 2..4, et propagent
+      `curvature_ahead_1` aux indices 5..6).
+    - Modèle 5D (`spatio_temporal`, séquence de 4 frames) :
+      remplace `[v, yaw_rate, lateral_error, heading_error, curvature_ahead_1]` (indices 0..4).
+    """
+
+    def __init__(
+        self,
+        env: gym.Env[Dict[str, np.ndarray], np.ndarray],
+        vision_model: Any,
+        is_temporal: bool = False,
+        seq_len: int = 4,
+        device: str = "cpu",
+    ) -> None:
+        super().__init__(env)
+        self.vision_model = vision_model
+        self.is_temporal = bool(is_temporal)
+        self.seq_len = int(seq_len)
+        self.device = device
+        self._seq_buffer: Deque[np.ndarray] = deque(maxlen=self.seq_len)
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: Dict[str, Any] | None = None,
+    ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+        self._seq_buffer.clear()
+        return super().reset(seed=seed, options=options)
+
+    def observation(self, observation: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+        import torch
+
+        img = observation["image"]
+        chw = np.transpose(img, (2, 0, 1)).astype(np.float32) / 255.0
+
+        was_training = self.vision_model.training
+        self.vision_model.eval()
+        with torch.no_grad():
+            if self.is_temporal:
+                while len(self._seq_buffer) < self.seq_len:
+                    self._seq_buffer.append(chw)
+                self._seq_buffer.append(chw)
+                inp = torch.from_numpy(np.stack(list(self._seq_buffer), axis=0)).unsqueeze(0).to(self.device)
+            else:
+                inp = torch.from_numpy(chw).unsqueeze(0).to(self.device)
+            pred = self.vision_model(inp)
+            if isinstance(pred, tuple):
+                pred = pred[0]
+            pred_np = pred.detach().cpu().numpy()[0]
+        if was_training:
+            self.vision_model.train()
+
+        est_state = observation["state"].copy()
+        if self.is_temporal and pred_np.shape[0] >= 5:
+            est_state[:5] = pred_np[:5]
+            est_state[5] = pred_np[4]
+            est_state[6] = pred_np[4]
+        else:
+            est_state[2:5] = pred_np[:3]
+            est_state[5] = pred_np[2]
+            est_state[6] = pred_np[2]
+
+        out = dict(observation)
+        out["state"] = est_state.astype(np.float32)
+        return out

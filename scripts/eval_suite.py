@@ -60,10 +60,20 @@ class EvalMetrics:
 def load_custom_agent_policy(
     algo_name: str,
     checkpoint_path: str | Path | None = None,
+    vision_algo: str | None = None,
+    vision_checkpoint_path: str | Path | None = None,
+    save_root: str | Path = "checkpoints",
     state_dim: int = 11,
 ) -> Callable[[Dict[str, np.ndarray]], np.ndarray]:
-    """Charge n'importe quel agent du labo via `LabAgent` (`src/agent_factory.py`) et retourne `obs -> action`."""
-    agent = LabAgent(algo=algo_name, state_dim=state_dim, checkpoint_path=checkpoint_path)
+    """Charge n'importe quel combo `(vision_algo -> pilot_algo)` via `LabAgent` et retourne `obs -> action`."""
+    agent = LabAgent(
+        algo=algo_name,
+        vision_algo=vision_algo,
+        state_dim=state_dim,
+        checkpoint_path=checkpoint_path,
+        vision_checkpoint_path=vision_checkpoint_path,
+        save_root=save_root,
+    )
     return agent.act
 
 

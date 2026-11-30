@@ -1,18 +1,22 @@
 """Script CLI unifié d'entraînement Imitation & Offline RL (`src/rl/offline/train_offline.py`).
 
 Supporte les 5 algorithmes :
-1. `dagger`    -> `DAggerTrainer` (Apprentissage par imitation interactif avec requête à l'expert Stanley)
-2. `dt`        -> `DecisionTransformer` (Modélisation causale `(RTG, state, action)`)
-3. `iql`       -> `IQLAgent` (Implicit Q-Learning : expectile regression + AWR)
-4. `cql`       -> `CQLAgent` (Conservative Q-Learning)
-5. `diffusion` -> `DiffusionPolicyAgent` (Génération de chunks d'actions par diffusion DDPM)
+1. `dagger`    -> `DAggerTrainer`
+2. `dt`        -> `DecisionTransformer`
+3. `iql`       -> `IQLAgent`
+4. `cql`       -> `CQLAgent`
+5. `diffusion` -> `DiffusionPolicyAgent`
+
+Retourne un dictionnaire d'historique (`epoch_losses`, `checkpoint_path`, `agent`) et supporte
+un callback `on_epoch_end(epoch, model_or_agent, loss)` pour le suivi live.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
-from typing import Literal
+from typing import Any, Callable, Dict, List, Literal
 
 import numpy as np
 import torch
@@ -45,15 +49,17 @@ def run_offline_training(
     batch_size: int = 64,
     save_dir: str | Path = "checkpoints/offline_rl",
     seed: int = 42,
-) -> None:
+    on_epoch_end: Callable[[int, Any, float], None] | None = None,
+) -> Dict[str, Any]:
     """Exécute le pipeline d'entraînement pour l'algorithme Offline RL / Imitation choisi."""
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     out_dir = Path(save_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_file = out_dir / f"{algo}_best.pt"
+    epoch_losses: List[float] = []
 
-    # 1. Cas particulier interactif : DAgger
     if algo == "dagger":
         env = AutonomousCarEnv(
             render_mode=None,
@@ -69,13 +75,15 @@ def run_offline_training(
         for it in range(epochs):
             beta = trainer.compute_beta(it)
             trainer.collect_and_query_expert(env, num_steps=1000, beta=beta)
-            loss = trainer.train_policy_epoch(batch_size=batch_size)
+            loss = float(trainer.train_policy_epoch(batch_size=batch_size))
+            epoch_losses.append(loss)
             print(f"DAgger Iter {it + 1:02d}/{epochs:02d} | Beta: {beta:.3f} | Loss: {loss:.5f}")
-        trainer.save(out_dir / "dagger_best.pt")
+            trainer.save(ckpt_file)
+            if on_epoch_end is not None:
+                on_epoch_end(it + 1, trainer, loss)
         env.close()
-        return
+        return {"algo": algo, "epoch_losses": epoch_losses, "checkpoint_path": str(ckpt_file), "agent": trainer}
 
-    # 2. Chargement ou collecte automatique du dataset hors-ligne `.npz`
     ds_file = Path(dataset_path)
     if not ds_file.exists():
         print(f"[OfflineRL] Collecte initiale du dataset ({num_collect_steps} transitions) -> {ds_file}")
@@ -94,21 +102,28 @@ def run_offline_training(
     state_dim = int(raw_data["states"].shape[1])
     print(f"[OfflineRL] Algo: {algo.upper()} | StateDim: {state_dim} | Device: {device} | Epochs: {epochs}")
 
+    trained_obj: Any = None
     if algo == "dt":
-        dataset = SequenceTrajectoryDataset(raw_data, context_len=20)
+        dataset: Any = SequenceTrajectoryDataset(raw_data, context_len=20)
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
         model = DecisionTransformer(state_dim=state_dim).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
-
         for ep in range(1, epochs + 1):
+            losses = []
             for batch in loader:
                 batch_dev = {k: v.to(device) for k, v in batch.items()}
                 optimizer.zero_grad()
                 loss_dict = model.compute_loss(batch_dev)
                 loss_dict["loss"].backward()
                 optimizer.step()
-            print(f"DT Epoch {ep:02d}/{epochs:02d} terminée.")
-        model.save(out_dir / "dt_best.pt")
+                losses.append(float(loss_dict["loss"].item()))
+            mean_l = float(np.mean(losses))
+            epoch_losses.append(mean_l)
+            print(f"DT Epoch {ep:02d}/{epochs:02d} | Loss: {mean_l:.5f}")
+            model.save(ckpt_file)
+            if on_epoch_end is not None:
+                on_epoch_end(ep, model, mean_l)
+        trained_obj = model
 
     elif algo in ("iql", "cql"):
         dataset = OfflineTransitionDataset(raw_data)
@@ -119,37 +134,51 @@ def run_offline_training(
             else CQLAgent(state_dim=state_dim, device=device)
         )
         for ep in range(1, epochs + 1):
+            losses = []
             for batch in loader:
                 batch_dev = {k: v.to(device) for k, v in batch.items()}
-                agent.update(batch_dev)
-            print(f"{algo.upper()} Epoch {ep:02d}/{epochs:02d} terminée.")
-        agent.save(out_dir / f"{algo}_best.pt")
+                upd = agent.update(batch_dev)
+                if isinstance(upd, dict) and upd:
+                    losses.append(float(next(iter(upd.values()))))
+            mean_l = float(np.mean(losses)) if losses else 0.0
+            epoch_losses.append(mean_l)
+            print(f"{algo.upper()} Epoch {ep:02d}/{epochs:02d} | Loss: {mean_l:.5f}")
+            agent.save(ckpt_file)
+            if on_epoch_end is not None:
+                on_epoch_end(ep, agent, mean_l)
+        trained_obj = agent
 
     elif algo == "diffusion":
         dataset = ActionChunkDataset(raw_data, pred_horizon=12)
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
         agent = DiffusionPolicyAgent(state_dim=state_dim, pred_horizon=12, device=device)
         optimizer = torch.optim.AdamW(agent.noise_pred_net.parameters(), lr=3e-4, weight_decay=1e-4)
-
         for ep in range(1, epochs + 1):
+            losses = []
             for batch in loader:
                 batch_dev = {k: v.to(device) for k, v in batch.items()}
                 optimizer.zero_grad()
                 loss_dict = agent.compute_loss(batch_dev)
                 loss_dict["loss"].backward()
                 optimizer.step()
-            print(f"Diffusion Policy Epoch {ep:02d}/{epochs:02d} terminée.")
-        agent.save(out_dir / "diffusion_best.pt")
+                losses.append(float(loss_dict["loss"].item()))
+            mean_l = float(np.mean(losses))
+            epoch_losses.append(mean_l)
+            print(f"Diffusion Policy Epoch {ep:02d}/{epochs:02d} | Loss: {mean_l:.5f}")
+            agent.save(ckpt_file)
+            if on_epoch_end is not None:
+                on_epoch_end(ep, agent, mean_l)
+        trained_obj = agent
+
+    summary = {"algo": algo, "epoch_losses": epoch_losses, "checkpoint_path": str(ckpt_file)}
+    (out_dir / f"{algo}_metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary["agent"] = trained_obj
+    return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Runner unifié Imitation & Offline RL")
-    parser.add_argument(
-        "--algo",
-        type=str,
-        choices=["dagger", "dt", "iql", "cql", "diffusion"],
-        default="iql",
-    )
+    parser.add_argument("--algo", type=str, choices=["dagger", "dt", "iql", "cql", "diffusion"], default="iql")
     parser.add_argument("--dataset", type=str, default="data/offline_trajectories.npz")
     parser.add_argument("--collect-steps", type=int, default=10_000)
     parser.add_argument("--difficulty", type=str, choices=["easy", "medium", "hard", "mixed"], default="hard")

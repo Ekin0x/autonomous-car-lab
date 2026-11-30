@@ -1,25 +1,29 @@
 """Script CLI unifié d'entraînement Online RL (`src/rl/online/train_online.py`).
 
-Permet de lancer en ligne de commande ou depuis Google Colab n'importe lequel des algorithmes :
-- Discrets (From Scratch) : `dqn`, `double_dqn`, `dueling_dqn`, `rainbow_lite`
-- Continus Standards      : `ppo`, `td3`, `sac`
-- Haute Efficacité UTD    : `droq`, `crossq`
-- RL Visuel (Caméra 64x64): `drq_v2`, `curl`
-- Model-Based RL          : `mini_dreamer`, `td_mpc2`
-- Duel 1v1                : `self_play`
+Fonctionnalités :
+- Supporte les 14 algorithmes Online RL (`dqn`, `double_dqn`, `dueling_dqn`, `rainbow_lite`,
+  `ppo`, `td3`, `sac`, `droq`, `crossq`, `drq_v2`, `curl`, `mini_dreamer`, `td_mpc2`, `self_play`).
+- Supporte le **couplage optionnel d'un modèle de Vision** (`vision_model_type` != `"none"`)
+  via `VisionStateWrapper` : l'agent RL apprend alors directement à partir des prédictions de
+  la caméra `64x64` (`resnet_coordconv`, `tiny_vit`, etc.) !
+- Corrige proprement le masque de bootstrap (`terminated` uniquement, jamais `truncated`).
+- Supporte un callback `on_progress_callback(step, agent, history)` pour observer en direct
+  l'agent rouler sur le circuit pendant son entraînement !
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Dict, List, Literal
 
 import numpy as np
 import torch
 
 from src.env.car_env import AutonomousCarEnv
 from src.env.track import TrackDifficulty
+from src.env.wrappers import VisionStateWrapper
 from src.rl.online.continuous_algos import PPOAgent, SACAgent, TD3Agent
 from src.rl.online.droq_crossq import CrossQAgent, DroQAgent
 from src.rl.online.model_based.mini_dreamer import MiniDreamerAgent
@@ -86,15 +90,20 @@ def build_online_agent(
 
 
 def run_online_training(
-    algo: OnlineAlgoChoice = "sac",
+    algo: OnlineAlgoChoice = "rainbow_lite",
+    vision_model_type: str = "none",
+    vision_checkpoint: str | Path | None = None,
     difficulty: TrackDifficulty = "hard",
-    enable_opponent: bool = False,
-    total_steps: int = 50_000,
-    batch_size: int = 128,
+    enable_opponent: bool = True,
+    total_steps: int = 30_000,
+    batch_size: int = 64,
     save_dir: str | Path = "checkpoints/online_rl",
+    save_root: str | Path = "checkpoints",
     seed: int = 42,
-) -> None:
-    """Boucle d'entraînement générique Online RL avec gestion de l'environnement et des checkpoints."""
+    callback_every_steps: int = 0,
+    on_progress_callback: Callable[[int, Any, Dict[str, Any]], None] | None = None,
+) -> Dict[str, Any]:
+    """Boucle d'entraînement Online RL avec couplage Vision optionnel, métriques et callback live."""
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -108,17 +117,41 @@ def run_online_training(
         enable_opponent=use_opp,
         seed=seed,
     )
-    env = DiscreteActionWrapper(base_env) if is_discrete else base_env
+    env: Any = base_env
+
+    # Couplage optionnel d'un modèle de Vision en entrée de l'agent RL
+    vis_clean = vision_model_type.strip()
+    if vis_clean.startswith("none"):
+        vis_clean = "none"
+    loaded_vision_model = None
+    if vis_clean != "none":
+        if algo in ("drq_v2", "curl"):
+            print(f"[OnlineRL] Info: '{algo}' est déjà End-to-End sur pixels, le modèle de vision externe est ignoré.")
+        else:
+            from src.agent_factory import load_vision_model
+
+            loaded_vision_model, is_temp = load_vision_model(
+                vis_clean,
+                checkpoint_path=vision_checkpoint,
+                save_root=save_root,
+                device=device,
+            )
+            env = VisionStateWrapper(env, loaded_vision_model, is_temporal=is_temp, device=device)
+
+    if is_discrete:
+        env = DiscreteActionWrapper(env)
 
     state_dim = base_env.observation_space["state"].shape[0]
-    num_disc = env.action_space.n if is_discrete else 15  # type: ignore[attr-defined]
+    num_disc = env.action_space.n if is_discrete else 15
 
     out_dir = Path(save_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    best_ckpt_path = out_dir / f"{algo}_best.pt"
+    last_ckpt_path = out_dir / f"{algo}_last.pt"
 
     print(
-        f"[OnlineRL] Algo: {algo} | Difficulty: {difficulty} | Opponent: {use_opp} | "
-        f"StateDim: {state_dim} | Device: {device} | Steps: {total_steps}"
+        f"[OnlineRL] Algo: {algo} | Vision: {vis_clean} | Difficulty: {difficulty} | "
+        f"Opponent: {use_opp} | StateDim: {state_dim} | Device: {device} | Steps: {total_steps}"
     )
 
     agent = build_online_agent(
@@ -130,18 +163,23 @@ def run_online_training(
 
     obs, _ = env.reset(seed=seed)
     ep_reward = 0.0
+    ep_len = 0
     best_ep_reward = -float("inf")
     ep_idx = 0
 
-    for step in range(1, total_steps + 1):
-        # Décroissance linéaire d'epsilon pour les algos discrets (DQN / Rainbow-Lite)
-        eps = max(0.05, 1.0 - 0.95 * (step / max(1, int(0.6 * total_steps))))
+    episode_rewards: List[float] = []
+    episode_lengths: List[int] = []
+    episode_steps: List[int] = []
+    losses_log: List[float] = []
 
-        if algo in ("drq_v2",):
+    for step in range(1, total_steps + 1):
+        eps = max(0.05, 1.0 - 0.95 * (step / max(1, int(0.65 * total_steps))))
+
+        if algo == "drq_v2":
             chw = np.transpose(obs["image"], (2, 0, 1))
             stacked = np.concatenate([chw, chw, chw], axis=0)
             action = agent.select_action(stacked, step=step)
-        elif algo in ("curl",):
+        elif algo == "curl":
             chw = np.transpose(obs["image"], (2, 0, 1))
             stacked = np.concatenate([chw, chw, chw], axis=0)
             action = agent.select_action(stacked)
@@ -154,39 +192,90 @@ def run_online_training(
             action = out_act[0] if isinstance(out_act, tuple) else out_act
 
         next_obs, reward, terminated, truncated, _ = env.step(action)
-        done = terminated or truncated
-        ep_reward += reward
+        ep_done = bool(terminated or truncated)
+        ep_reward += float(reward)
+        ep_len += 1
 
         if hasattr(agent, "buffer"):
-            agent.buffer.add(obs["state"], action, reward, next_obs["state"], done)
-            if getattr(agent.buffer, "size", 0) >= batch_size:
-                agent.update(batch_size=batch_size)
+            # IMPORTANT RL : bootstrap mask = terminated uniquement (pas truncated !)
+            agent.buffer.add(obs["state"], action, float(reward), next_obs["state"], bool(terminated))
+            if getattr(agent.buffer, "size", 0) >= max(batch_size, 256):
+                upd = agent.update(batch_size=batch_size)
+                if isinstance(upd, dict):
+                    first_val = next(iter(upd.values()), None)
+                    if first_val is not None:
+                        losses_log.append(float(first_val))
 
         obs = next_obs
-        if done:
+        if ep_done:
             ep_idx += 1
+            episode_rewards.append(ep_reward)
+            episode_lengths.append(ep_len)
+            episode_steps.append(step)
+
             if ep_reward > best_ep_reward and hasattr(agent, "save"):
                 best_ep_reward = ep_reward
-                agent.save(out_dir / f"{algo}_best.pt")
+                agent.save(best_ckpt_path)
+
             if ep_idx % 5 == 0 or ep_idx == 1:
+                avg10 = float(np.mean(episode_rewards[-10:]))
                 print(
                     f"[OnlineRL] Step {step:6d}/{total_steps} | Ep {ep_idx:4d} | "
-                    f"Reward: {ep_reward:+8.2f} | Best: {best_ep_reward:+8.2f}"
+                    f"Rew: {ep_reward:+7.1f} | Avg10: {avg10:+7.1f} | Best: {best_ep_reward:+7.1f} | Len: {ep_len:3d}"
                 )
             obs, _ = env.reset()
             ep_reward = 0.0
+            ep_len = 0
+
+        if (
+            on_progress_callback is not None
+            and callback_every_steps > 0
+            and step % callback_every_steps == 0
+        ):
+            if hasattr(agent, "save"):
+                agent.save(last_ckpt_path)
+            on_progress_callback(
+                step,
+                agent,
+                {
+                    "episode_rewards": list(episode_rewards),
+                    "episode_lengths": list(episode_lengths),
+                    "episode_steps": list(episode_steps),
+                    "vision_model_instance": loaded_vision_model,
+                },
+            )
 
     if hasattr(agent, "save"):
-        final_path = agent.save(out_dir / f"{algo}_last.pt")
-        if not (out_dir / f"{algo}_best.pt").exists():
-            agent.save(out_dir / f"{algo}_best.pt")
-        print(f"[OnlineRL] Checkpoint sauvegardé : {final_path}")
+        agent.save(last_ckpt_path)
+        if not best_ckpt_path.exists():
+            agent.save(best_ckpt_path)
+        print(f"[OnlineRL] Checkpoints sauvegardés : {best_ckpt_path} & {last_ckpt_path}")
 
     env.close()
 
+    history: Dict[str, Any] = {
+        "algo": algo,
+        "vision_model_type": vis_clean,
+        "total_steps": total_steps,
+        "num_episodes": len(episode_rewards),
+        "best_ep_reward": float(best_ep_reward) if episode_rewards else 0.0,
+        "mean_last_10_reward": float(np.mean(episode_rewards[-10:])) if episode_rewards else 0.0,
+        "mean_ep_length": float(np.mean(episode_lengths)) if episode_lengths else 0.0,
+        "episode_rewards": episode_rewards,
+        "episode_lengths": episode_lengths,
+        "episode_steps": episode_steps,
+        "mean_loss": float(np.mean(losses_log[-200:])) if losses_log else 0.0,
+        "best_checkpoint": str(best_ckpt_path),
+        "last_checkpoint": str(last_ckpt_path),
+    }
+    (out_dir / f"{algo}_metrics.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+    history["agent"] = agent
+    history["vision_model_instance"] = loaded_vision_model
+    return history
+
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Runner unifié Online RL (14 algorithmes)")
+    parser = argparse.ArgumentParser(description="Runner unifié Online RL (14 algorithmes + couplage Vision)")
     parser.add_argument(
         "--algo",
         type=str,
@@ -206,18 +295,22 @@ def main() -> None:
             "td_mpc2",
             "self_play",
         ],
-        default="sac",
+        default="rainbow_lite",
     )
+    parser.add_argument("--vision-model", type=str, default="none", help="Modèle de vision à brancher en entrée (ou 'none')")
+    parser.add_argument("--vision-ckpt", type=str, default=None, help="Chemin optionnel du checkpoint vision")
     parser.add_argument("--difficulty", type=str, choices=["easy", "medium", "hard", "mixed"], default="hard")
     parser.add_argument("--opponent", action="store_true", help="Active l'adversaire 1v1")
-    parser.add_argument("--steps", type=int, default=50_000)
-    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--steps", type=int, default=30_000)
+    parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--save-dir", type=str, default="checkpoints/online_rl")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     run_online_training(
         algo=args.algo,  # type: ignore[arg-type]
+        vision_model_type=args.vision_model,
+        vision_checkpoint=args.vision_ckpt,
         difficulty=args.difficulty,  # type: ignore[arg-type]
         enable_opponent=args.opponent,
         total_steps=args.steps,

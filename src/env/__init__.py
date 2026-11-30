@@ -7,6 +7,7 @@ from src.env.wrappers import (
     ImageOnlyWrapper,
     RandomShiftWrapper,
     StateOnlyWrapper,
+    VisionStateWrapper,
     VisualPerturbationWrapper,
 )
 
@@ -22,4 +23,5 @@ __all__ = [
     "RandomShiftWrapper",
     "StateOnlyWrapper",
     "ImageOnlyWrapper",
+    "VisionStateWrapper",
 ]

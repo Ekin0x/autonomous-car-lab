@@ -1,27 +1,22 @@
-"""Arène de Course 1v1 Universelle (`scripts/race_arena.py`) — Duel entre 2 Algos au Choix.
+"""Arène de Course 1v1 Universelle (`scripts/race_arena.py`) — Duel entre 2 Modèles (Vision + Pilote).
 
-Permet d'affronter ou de faire s'affronter N'IMPORTE QUELS deux algorithmes du laboratoire
-(`--p1` et `--p2`) grâce à `src/agent_factory.py` :
-- Contrôle classique : `stanley_aggressive` (`stanley`), `stanley_standard`
-- Vision + Stanley   : `vision:resnet_coordconv`, `vision:tiny_vit`, `vision:mobilenet_v3`,
-                       `vision:spatio_temporal`, `vision:state_estimator`
-- Online RL          : `dqn`, `double_dqn`, `dueling_dqn`, `rainbow_lite`, `ppo`, `td3`, `sac`,
-                       `droq`, `crossq`, `drq_v2`, `curl`, `mini_dreamer`, `td_mpc2`
-- Offline RL         : `dagger`, `dt`, `iql`, `cql`, `diffusion`
-- Contrôle Optimal   : `lqr`, `ltv_mpc`, `residual_cbf`
-- Stable-Baselines3  : `sb3_rl` (`rl`)
-- Pilote Humain      : `human` (clavier en local)
-
-Utilisable à la fois en local (fenêtre Pygame interactive) et sur Google Colab
-(`--headless-steps 400 --record-mp4 videos/duel_1v1.mp4`).
+Permet de faire s'affronter N'IMPORTE QUELS deux modèles :
+- Chaque voiture peut combiner un **Modèle de Vision** (`none`, `resnet_coordconv`, `tiny_vit`,
+  `mobilenet_v3`, `spatio_temporal`, `state_estimator`) avec un **Pilote** (`stanley_aggressive`,
+  `stanley_standard`, `rainbow_lite`, `dqn`, `ppo`, `td3`, `sac`, `droq`, `crossq`, `drq_v2`,
+  `curl`, `mini_dreamer`, `td_mpc2`, `dagger`, `dt`, `iql`, `cql`, `diffusion`, `lqr`, `ltv_mpc`,
+  `residual_cbf`, `sb3_rl`, ou `human` en local).
+- Supporte `perturb_cameras=True` (masques d'occlusion noirs + retard FIFO sur les caméras 64x64)
+  et `frame_callback` pour le streaming live dans Google Colab.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from pathlib import Path
 import sys
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Deque, Dict
 
 import cv2
 import numpy as np
@@ -30,39 +25,80 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.agent_factory import ALL_LAB_ALGOS, LabAgent
+from src.agent_factory import ALL_LAB_ALGOS, LabAgent, VISION_CHOICES
 from src.env.car_env import AutonomousCarEnv
 from src.env.track import TrackDifficulty
 
 
+class _CameraPerturber:
+    """Applique retard FIFO + masques d'occlusion noirs sur le flux caméra d'une voiture en 1v1."""
+
+    def __init__(self, delay_steps: int = 2, occlusion_prob: float = 0.35, seed: int = 0) -> None:
+        self.delay_steps = int(delay_steps)
+        self.occlusion_prob = float(occlusion_prob)
+        self.rng = np.random.default_rng(seed)
+        self._buf: Deque[np.ndarray] = deque(maxlen=self.delay_steps + 1)
+
+    def reset(self, first_img: np.ndarray) -> np.ndarray:
+        self._buf.clear()
+        for _ in range(self.delay_steps + 1):
+            self._buf.append(first_img.copy())
+        return self.apply(first_img)
+
+    def apply(self, img: np.ndarray) -> np.ndarray:
+        self._buf.append(img.copy())
+        out = self._buf[0].copy()
+        if self.rng.random() < self.occlusion_prob:
+            h, w, _ = out.shape
+            for _ in range(int(self.rng.integers(1, 3))):
+                ph = int(self.rng.integers(10, 24))
+                pw = int(self.rng.integers(10, 24))
+                y0 = int(self.rng.integers(0, max(1, h - ph + 1)))
+                x0 = int(self.rng.integers(0, max(1, w - pw + 1)))
+                out[y0 : y0 + ph, x0 : x0 + pw, :] = 0
+        return out
+
+
 class ArenaDriver:
-    """Encapsule un pilote de course (n'importe quel `LabAgent` ou pilote `human`)."""
+    """Encapsule un pilote de course (`LabAgent`, override en mémoire, ou pilote `human`)."""
 
     def __init__(
         self,
         agent_type: str,
         name: str,
+        vision_type: str = "none",
         state_dim: int = 11,
         model_path: str | None = None,
+        vision_model_path: str | None = None,
+        save_root: str | Path = "checkpoints",
         speed_scale: float = 1.0,
+        agent_override: LabAgent | None = None,
     ) -> None:
         self.agent_type = agent_type
+        self.vision_type = vision_type
         self.name = name
         self.state_dim = state_dim
         self.model_path = model_path
+        self.vision_model_path = vision_model_path
         self.speed_scale = speed_scale
         self._manual_steer: float = 0.0
-        self.lab_agent: LabAgent | None = None
+        self.lab_agent: LabAgent | None = agent_override
 
-        if agent_type != "human":
-            normalized = "stanley_aggressive" if agent_type == "stanley" else agent_type
-            normalized = "sb3_rl" if normalized == "rl" else normalized
+        if self.lab_agent is not None:
+            self.label = self.lab_agent.display_name
+        elif agent_type != "human":
             self.lab_agent = LabAgent(
-                algo=normalized,
+                algo=agent_type,
+                vision_algo=vision_type,
                 state_dim=state_dim,
                 checkpoint_path=model_path,
+                vision_checkpoint_path=vision_model_path,
+                save_root=save_root,
                 speed_scale=speed_scale,
             )
+            self.label = self.lab_agent.display_name
+        else:
+            self.label = "HUMAN"
 
     def reset(self) -> None:
         self._manual_steer = 0.0
@@ -74,7 +110,6 @@ class ArenaDriver:
         obs: Dict[str, np.ndarray],
         manual_controls: tuple[bool, bool, bool, bool] = (False, False, False, False),
     ) -> np.ndarray:
-        """Retourne l'action `[steer, throttle_brake]` dans `[-1, 1]^2`."""
         if self.agent_type == "human" or self.lab_agent is None:
             left, right, up, down = manual_controls
             target_steer = (1.0 if left else 0.0) - (1.0 if right else 0.0)
@@ -89,37 +124,43 @@ def compose_arena_dashboard(
     env: AutonomousCarEnv,
     p1_driver: ArenaDriver,
     p2_driver: ArenaDriver,
+    cam1_img: np.ndarray | None = None,
+    cam2_img: np.ndarray | None = None,
     total_laps: int = 3,
     height: int = 620,
+    banner_title: str | None = None,
 ) -> tuple[np.ndarray, dict[str, tuple[int, int, int, int]]]:
     """Assemble le HUD de course 1v1 (Vue Globale + 2 Caméras 64x64 + Classement P1/P2 + Boutons)."""
     global_view = env.render_global_view(target_height=height)
     gh, gw, _ = global_view.shape
 
-    panel_w = 400
+    panel_w = 410
     panel = np.full((gh, panel_w, 3), 20, dtype=np.uint8)
 
-    # 1. Bandeau de titre & difficulté
+    # 1. Bandeau de titre
     cv2.rectangle(panel, (0, 0), (panel_w, 42), (34, 38, 48), -1)
+    header_txt = banner_title or f"1v1 RACE ARENA  |  TRACK: {env.difficulty.upper()}"
     cv2.putText(
         panel,
-        f"1v1 RACE ARENA  |  TRACK: {env.difficulty.upper()}",
-        (16, 27),
+        header_txt[:42],
+        (14, 27),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.54,
+        0.50,
         (245, 245, 250),
         1,
         cv2.LINE_AA,
     )
 
     # 2. Double Caméra Embarquée 64x64 côte à côte
-    cam_sz = 164
-    y_cam = 70
+    cam_sz = 168
+    y_cam = 72
     x_cam1 = 18
     x_cam2 = panel_w - 18 - cam_sz
 
-    cam1_up = cv2.resize(env.last_ego_image, (cam_sz, cam_sz), interpolation=cv2.INTER_NEAREST)
-    cam2_up = cv2.resize(env.last_opp_image, (cam_sz, cam_sz), interpolation=cv2.INTER_NEAREST)
+    c1_src = cam1_img if cam1_img is not None else env.last_ego_image
+    c2_src = cam2_img if cam2_img is not None else env.last_opp_image
+    cam1_up = cv2.resize(c1_src, (cam_sz, cam_sz), interpolation=cv2.INTER_NEAREST)
+    cam2_up = cv2.resize(c2_src, (cam_sz, cam_sz), interpolation=cv2.INTER_NEAREST)
 
     panel[y_cam : y_cam + cam_sz, x_cam1 : x_cam1 + cam_sz] = cam1_up
     panel[y_cam : y_cam + cam_sz, x_cam2 : x_cam2 + cam_sz] = cam2_up
@@ -127,10 +168,10 @@ def compose_arena_dashboard(
     cv2.rectangle(panel, (x_cam1 - 2, y_cam - 2), (x_cam1 + cam_sz + 2, y_cam + cam_sz + 2), (235, 55, 55), 2)
     cv2.rectangle(panel, (x_cam2 - 2, y_cam - 2), (x_cam2 + cam_sz + 2, y_cam + cam_sz + 2), (45, 160, 255), 2)
 
-    p1_short = p1_driver.agent_type[:18].upper()
-    p2_short = p2_driver.agent_type[:18].upper()
-    cv2.putText(panel, f"C1: {p1_short}", (x_cam1, y_cam - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (255, 110, 110), 1, cv2.LINE_AA)
-    cv2.putText(panel, f"C2: {p2_short}", (x_cam2, y_cam - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (100, 195, 255), 1, cv2.LINE_AA)
+    p1_short = p1_driver.label[:20]
+    p2_short = p2_driver.label[:20]
+    cv2.putText(panel, f"C1: {p1_short}", (x_cam1, y_cam - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (255, 115, 115), 1, cv2.LINE_AA)
+    cv2.putText(panel, f"C2: {p2_short}", (x_cam2, y_cam - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (105, 195, 255), 1, cv2.LINE_AA)
 
     # 3. Classement en direct
     s1 = env.physics.state
@@ -144,17 +185,17 @@ def compose_arena_dashboard(
     cv2.rectangle(panel, (16, y_board), (panel_w - 16, y_board + 102), (80, 90, 110), 1)
 
     if gap_m >= 0.0:
-        p1_str = f"P1  C1 ({p1_short[:12]}) | Lap {env.ego_laps + 1}/{total_laps}"
-        p2_str = f"P2  C2 ({p2_short[:12]}) | -{abs(gap_m):5.1f}m (-{gap_s:4.2f}s)"
+        p1_str = f"P1  C1 ({p1_short[:14]}) | Lap {env.ego_laps + 1}/{total_laps}"
+        p2_str = f"P2  C2 ({p2_short[:14]}) | -{abs(gap_m):5.1f}m (-{gap_s:4.2f}s)"
         p1_col, p2_col = (255, 105, 105), (120, 200, 255)
     else:
-        p1_str = f"P1  C2 ({p2_short[:12]}) | Lap {env.opp_laps + 1}/{total_laps}"
-        p2_str = f"P2  C1 ({p1_short[:12]}) | -{abs(gap_m):5.1f}m (-{gap_s:4.2f}s)"
+        p1_str = f"P1  C2 ({p2_short[:14]}) | Lap {env.opp_laps + 1}/{total_laps}"
+        p2_str = f"P2  C1 ({p1_short[:14]}) | -{abs(gap_m):5.1f}m (-{gap_s:4.2f}s)"
         p1_col, p2_col = (120, 200, 255), (255, 105, 105)
 
     cv2.putText(panel, "LIVE STANDINGS", (26, y_board + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (245, 215, 70), 1, cv2.LINE_AA)
-    cv2.putText(panel, p1_str, (26, y_board + 54), cv2.FONT_HERSHEY_SIMPLEX, 0.44, p1_col, 1, cv2.LINE_AA)
-    cv2.putText(panel, p2_str, (26, y_board + 82), cv2.FONT_HERSHEY_SIMPLEX, 0.44, p2_col, 1, cv2.LINE_AA)
+    cv2.putText(panel, p1_str, (26, y_board + 54), cv2.FONT_HERSHEY_SIMPLEX, 0.42, p1_col, 1, cv2.LINE_AA)
+    cv2.putText(panel, p2_str, (26, y_board + 82), cv2.FONT_HERSHEY_SIMPLEX, 0.42, p2_col, 1, cv2.LINE_AA)
 
     # 4. Télémétrie comparée
     y_tel = y_board + 124
@@ -176,11 +217,11 @@ def compose_arena_dashboard(
 
     cv2.rectangle(panel, (bx1, btn1_y1), (bx2, btn1_y2), (45, 130, 85), -1)
     cv2.rectangle(panel, (bx1, btn1_y1), (bx2, btn1_y2), (230, 235, 240), 1)
-    cv2.putText(panel, "[R] NOUVEAU CIRCUIT  |  [D] DIFFICULTE", (bx1 + 20, btn1_y1 + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(panel, "[R] NOUVEAU CIRCUIT  |  [D] DIFFICULTE", (bx1 + 22, btn1_y1 + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 1, cv2.LINE_AA)
 
     cv2.rectangle(panel, (bx1, btn2_y1), (bx2, btn2_y2), (195, 95, 35), -1)
     cv2.rectangle(panel, (bx1, btn2_y1), (bx2, btn2_y2), (230, 235, 240), 1)
-    cv2.putText(panel, f"[TAB] CAR 1 : {p1_short[:14]} <-> HUMAN", (bx1 + 20, btn2_y1 + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(panel, f"[TAB] CAR 1 : {p1_short[:15]} <-> HUMAN", (bx1 + 20, btn2_y1 + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
 
     combined = np.hstack([global_view, panel])
     buttons = {
@@ -193,48 +234,89 @@ def compose_arena_dashboard(
 def run_race_arena(
     p1_type: str = "stanley_aggressive",
     p2_type: str = "stanley_standard",
+    p1_vision: str = "none",
+    p2_vision: str = "none",
     p1_model: str | None = None,
     p2_model: str | None = None,
+    p1_vision_model: str | None = None,
+    p2_vision_model: str | None = None,
+    save_root: str | Path = "checkpoints",
     difficulty: TrackDifficulty = "hard",
     laps: int = 3,
     seed: int = 42,
+    perturb_cameras: bool = False,
     headless_steps: int = 0,
     record_mp4: str | None = None,
     frame_callback: Callable[[np.ndarray, int], None] | None = None,
+    banner_title: str | None = None,
+    p1_agent_override: LabAgent | None = None,
+    p2_agent_override: LabAgent | None = None,
 ) -> Dict[str, Any]:
-    """Exécute le duel 1v1 en mode interactif Pygame ou en mode Headless / Vidéo MP4."""
+    """Exécute un duel 1v1 en mode interactif Pygame ou Headless / Live Stream Colab / MP4."""
     env = AutonomousCarEnv(
         render_mode="rgb_array",
         difficulty=difficulty,
         enable_opponent=True,
-        opponent_speed_scale=1.0,  # Égalité mécanique 100% équitable entre Car 1 et Car 2
+        opponent_speed_scale=1.0,
         max_episode_steps=4000,
         regenerate_track_on_reset=True,
         seed=seed,
     )
     state_dim = env.observation_space["state"].shape[0]
 
-    p1_driver = ArenaDriver(p1_type, name="Car 1 (Rouge)", state_dim=state_dim, model_path=p1_model, speed_scale=1.0)
-    p2_driver = ArenaDriver(p2_type, name="Car 2 (Bleu)", state_dim=state_dim, model_path=p2_model, speed_scale=0.95)
+    p1_driver = ArenaDriver(
+        p1_type,
+        name="Car 1 (Rouge)",
+        vision_type=p1_vision,
+        state_dim=state_dim,
+        model_path=p1_model,
+        vision_model_path=p1_vision_model,
+        save_root=save_root,
+        speed_scale=1.0,
+        agent_override=p1_agent_override,
+    )
+    p2_driver = ArenaDriver(
+        p2_type,
+        name="Car 2 (Bleu)",
+        vision_type=p2_vision,
+        state_dim=state_dim,
+        model_path=p2_model,
+        vision_model_path=p2_vision_model,
+        save_root=save_root,
+        speed_scale=0.95,
+        agent_override=p2_agent_override,
+    )
 
     ego_obs, _ = env.reset(seed=seed, options={"grid_start": True, "opponent_lead_m": 6.0})
     opp_obs = env.get_opponent_obs()
     p1_driver.reset()
     p2_driver.reset()
 
+    p1_pert = _CameraPerturber(delay_steps=2, occlusion_prob=0.35, seed=seed) if perturb_cameras else None
+    p2_pert = _CameraPerturber(delay_steps=2, occlusion_prob=0.35, seed=seed + 1) if perturb_cameras else None
+    if p1_pert is not None and p2_pert is not None:
+        ego_obs = dict(ego_obs, image=p1_pert.reset(ego_obs["image"]))
+        opp_obs = dict(opp_obs, image=p2_pert.reset(opp_obs["image"]))
+
     writer = None
     if record_mp4:
         out_mp4 = Path(record_mp4)
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
-        first_frame, _ = compose_arena_dashboard(env, p1_driver, p2_driver, total_laps=laps)
+        first_frame, _ = compose_arena_dashboard(
+            env, p1_driver, p2_driver, ego_obs["image"], opp_obs["image"], total_laps=laps, banner_title=banner_title
+        )
         fh, fw, _ = first_frame.shape
         writer = cv2.VideoWriter(str(out_mp4), cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (fw, fh))
 
     if headless_steps > 0:
         overtakes = 0
         collisions = 0
+        p1_off_tracks = 0
         speeds_p1, speeds_p2 = [], []
+        sq_lat_p1, sq_lat_p2 = [], []
+        drift_p1, drift_p2 = 0, 0
         prev_leader = 1 if (env.ego_total_s >= env.opp_total_s) else 2
+        best_p1_dist, best_p2_dist = 0.0, 0.0
         final_gap = 0.0
 
         for step_idx in range(headless_steps):
@@ -242,57 +324,88 @@ def run_race_arena(
             a2 = p2_driver.act(opp_obs)
             ego_obs, opp_obs, _, _, term, trunc, info = env.step_duel(a1, a2)
 
+            if p1_pert is not None and p2_pert is not None:
+                ego_obs = dict(ego_obs, image=p1_pert.apply(ego_obs["image"]))
+                opp_obs = dict(opp_obs, image=p2_pert.apply(opp_obs["image"]))
+
             speeds_p1.append(env.physics.state.v * 3.6)
             speeds_p2.append(env.opponent_physics.state.v * 3.6)
+            if env.physics.state.is_drifting:
+                drift_p1 += 1
+            if env.opponent_physics.state.is_drifting:
+                drift_p2 += 1
+            if env.last_track_info is not None:
+                sq_lat_p1.append(env.last_track_info.lateral_error ** 2)
+            if env.opp_track_info is not None:
+                sq_lat_p2.append(env.opp_track_info.lateral_error ** 2)
             if info.get("collision", False):
                 collisions += 1
+            if info.get("off_track", False):
+                p1_off_tracks += 1
 
+            best_p1_dist = max(best_p1_dist, env.ego_total_s)
+            best_p2_dist = max(best_p2_dist, env.opp_total_s)
             final_gap = env.ego_total_s - env.opp_total_s
             cur_leader = 1 if final_gap >= 0.0 else 2
             if cur_leader != prev_leader:
                 overtakes += 1
                 prev_leader = cur_leader
 
-            frame, _ = compose_arena_dashboard(env, p1_driver, p2_driver, total_laps=laps)
+            frame, _ = compose_arena_dashboard(
+                env, p1_driver, p2_driver, ego_obs["image"], opp_obs["image"], total_laps=laps, banner_title=banner_title
+            )
             if writer is not None:
-                writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+                bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                if bgr.shape[1] != fw or bgr.shape[0] != fh:
+                    bgr = cv2.resize(bgr, (fw, fh), interpolation=cv2.INTER_AREA)
+                writer.write(bgr)
             if frame_callback is not None:
                 frame_callback(frame, step_idx)
 
             if term or trunc:
-                ego_obs, _ = env.reset(options={"grid_start": True, "opponent_lead_m": 6.0})
+                ego_obs, _ = env.reset(options={"regenerate_track": False, "grid_start": True, "opponent_lead_m": 6.0})
                 opp_obs = env.get_opponent_obs()
                 p1_driver.reset()
                 p2_driver.reset()
+                if p1_pert is not None and p2_pert is not None:
+                    ego_obs = dict(ego_obs, image=p1_pert.reset(ego_obs["image"]))
+                    opp_obs = dict(opp_obs, image=p2_pert.reset(opp_obs["image"]))
 
         if writer is not None:
             writer.release()
-            print(f"[Arena] Vidéo MP4 du duel enregistrée dans : {record_mp4}")
 
+        track_len = max(env.track.total_length, 1.0)
         stats = {
-            "p1_algo": p1_type,
-            "p2_algo": p2_type,
-            "winner": f"Car 1 ({p1_type})" if final_gap >= 0.0 else f"Car 2 ({p2_type})",
-            "final_gap_m": float(final_gap),
+            "p1_label": p1_driver.label,
+            "p2_label": p2_driver.label,
+            "winner": f"Car 1 ({p1_driver.label})" if final_gap >= 0.0 else f"Car 2 ({p2_driver.label})",
+            "final_gap_m": round(float(final_gap), 2),
             "overtakes": overtakes,
             "collisions": collisions,
-            "p1_mean_kmh": float(np.mean(speeds_p1)) if speeds_p1 else 0.0,
-            "p2_mean_kmh": float(np.mean(speeds_p2)) if speeds_p2 else 0.0,
+            "p1_off_tracks": p1_off_tracks,
+            "p1_mean_kmh": round(float(np.mean(speeds_p1)) if speeds_p1 else 0.0, 1),
+            "p2_mean_kmh": round(float(np.mean(speeds_p2)) if speeds_p2 else 0.0, 1),
+            "p1_max_kmh": round(float(np.max(speeds_p1)) if speeds_p1 else 0.0, 1),
+            "p2_max_kmh": round(float(np.max(speeds_p2)) if speeds_p2 else 0.0, 1),
+            "p1_rmse_lat_m": round(float(np.sqrt(np.mean(sq_lat_p1))) if sq_lat_p1 else 0.0, 3),
+            "p2_rmse_lat_m": round(float(np.sqrt(np.mean(sq_lat_p2))) if sq_lat_p2 else 0.0, 3),
+            "p1_lap_pct": round(100.0 * best_p1_dist / track_len, 1),
+            "p2_lap_pct": round(100.0 * best_p2_dist / track_len, 1),
+            "p1_drift_pct": round(100.0 * drift_p1 / max(1, headless_steps), 1),
+            "p2_drift_pct": round(100.0 * drift_p2 / max(1, headless_steps), 1),
             "video_path": record_mp4,
         }
-        print(
-            f"[Arena] Duel terminé ({headless_steps} pas) | Vainqueur: {stats['winner']} | "
-            f"Écart: {final_gap:+.1f}m | Dépassements: {overtakes} | Collisions: {collisions}"
-        )
         env.close()
         return stats
 
     import pygame
 
     pygame.init()
-    pygame.display.set_caption(f"Autonomous Car Lab - 1v1: {p1_type} vs {p2_type}")
+    pygame.display.set_caption(f"Autonomous Car Lab - 1v1: {p1_driver.label} vs {p2_driver.label}")
 
-    hud_rgb, buttons = compose_arena_dashboard(env, p1_driver, p2_driver, total_laps=laps)
+    hud_rgb, buttons = compose_arena_dashboard(
+        env, p1_driver, p2_driver, ego_obs["image"], opp_obs["image"], total_laps=laps, banner_title=banner_title
+    )
     screen = pygame.display.set_mode((hud_rgb.shape[1], hud_rgb.shape[0]))
     clock = pygame.time.Clock()
 
@@ -322,7 +435,9 @@ def run_race_arena(
                     p2_driver.reset()
                 elif event.key in (pygame.K_TAB, pygame.K_SPACE):
                     if p1_driver.agent_type == "human":
-                        p1_driver = ArenaDriver(saved_ai_type, "Car 1", state_dim=state_dim, model_path=p1_model)
+                        p1_driver = ArenaDriver(
+                            saved_ai_type, "Car 1", vision_type=p1_vision, state_dim=state_dim, model_path=p1_model, vision_model_path=p1_vision_model
+                        )
                     else:
                         saved_ai_type = p1_driver.agent_type
                         p1_driver = ArenaDriver("human", "Car 1", state_dim=state_dim)
@@ -338,7 +453,9 @@ def run_race_arena(
                 tx1, ty1, tx2, ty2 = buttons["toggle_human"]
                 if tx1 <= mx <= tx2 and ty1 <= my <= ty2:
                     if p1_driver.agent_type == "human":
-                        p1_driver = ArenaDriver(saved_ai_type, "Car 1", state_dim=state_dim, model_path=p1_model)
+                        p1_driver = ArenaDriver(
+                            saved_ai_type, "Car 1", vision_type=p1_vision, state_dim=state_dim, model_path=p1_model, vision_model_path=p1_vision_model
+                        )
                     else:
                         saved_ai_type = p1_driver.agent_type
                         p1_driver = ArenaDriver("human", "Car 1", state_dim=state_dim)
@@ -355,8 +472,13 @@ def run_race_arena(
         a1 = p1_driver.act(ego_obs, manual_controls=manual_ctrl)
         a2 = p2_driver.act(opp_obs, manual_controls=manual_ctrl)
         ego_obs, opp_obs, _, _, terminated, truncated, _ = env.step_duel(a1, a2)
+        if p1_pert is not None and p2_pert is not None:
+            ego_obs = dict(ego_obs, image=p1_pert.apply(ego_obs["image"]))
+            opp_obs = dict(opp_obs, image=p2_pert.apply(opp_obs["image"]))
 
-        hud_rgb, buttons = compose_arena_dashboard(env, p1_driver, p2_driver, total_laps=laps)
+        hud_rgb, buttons = compose_arena_dashboard(
+            env, p1_driver, p2_driver, ego_obs["image"], opp_obs["image"], total_laps=laps, banner_title=banner_title
+        )
         if writer is not None:
             writer.write(cv2.cvtColor(hud_rgb, cv2.COLOR_RGB2BGR))
 
@@ -378,17 +500,22 @@ def run_race_arena(
         writer.release()
     pygame.quit()
     env.close()
-    return {"p1_algo": p1_type, "p2_algo": p2_type}
+    return {"p1_label": p1_driver.label, "p2_label": p2_driver.label}
 
 
 def main() -> None:
     valid_choices = ALL_LAB_ALGOS + ["stanley", "rl", "human"]
-    parser = argparse.ArgumentParser(description="Arène de Course 1v1 Universelle (Tous Algos / Humain)")
-    parser.add_argument("--p1", type=str, choices=valid_choices, default="stanley_aggressive", help="Algorithme Voiture 1 (Rouge)")
-    parser.add_argument("--p2", type=str, choices=valid_choices, default="stanley_standard", help="Algorithme Voiture 2 (Bleue/Or)")
-    parser.add_argument("--p1-model", type=str, default=None, help="Chemin du checkpoint .pt/.zip pour P1")
-    parser.add_argument("--p2-model", type=str, default=None, help="Chemin du checkpoint .pt/.zip pour P2")
+    parser = argparse.ArgumentParser(description="Arène de Course 1v1 Universelle (Vision + Pilote)")
+    parser.add_argument("--p1", type=str, choices=valid_choices, default="stanley_aggressive")
+    parser.add_argument("--p2", type=str, choices=valid_choices, default="stanley_standard")
+    parser.add_argument("--p1-vision", type=str, choices=VISION_CHOICES, default="none")
+    parser.add_argument("--p2-vision", type=str, choices=VISION_CHOICES, default="none")
+    parser.add_argument("--p1-model", type=str, default=None)
+    parser.add_argument("--p2-model", type=str, default=None)
+    parser.add_argument("--p1-vision-model", type=str, default=None)
+    parser.add_argument("--p2-vision-model", type=str, default=None)
     parser.add_argument("--difficulty", type=str, choices=["easy", "medium", "hard", "mixed"], default="hard")
+    parser.add_argument("--perturb-cameras", action="store_true", help="Ajoute occlusions + retard FIFO sur les caméras")
     parser.add_argument("--laps", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--headless-steps", type=int, default=0)
@@ -398,11 +525,16 @@ def main() -> None:
     run_race_arena(
         p1_type=args.p1,
         p2_type=args.p2,
+        p1_vision=args.p1_vision,
+        p2_vision=args.p2_vision,
         p1_model=args.p1_model,
         p2_model=args.p2_model,
+        p1_vision_model=args.p1_vision_model,
+        p2_vision_model=args.p2_vision_model,
         difficulty=args.difficulty,  # type: ignore[arg-type]
         laps=args.laps,
         seed=args.seed,
+        perturb_cameras=args.perturb_cameras,
         headless_steps=args.headless_steps,
         record_mp4=args.record_mp4,
     )

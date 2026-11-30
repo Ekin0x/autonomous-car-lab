@@ -21,6 +21,7 @@ from gymnasium import spaces
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class ActionDiscretizer:
@@ -148,13 +149,13 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         r"""Échantillonne selon $P(i) = p_i^\alpha / \sum_k p_k^\alpha$ et retourne aussi `indices` et `weights`."""
         if self.size == 0:
             raise ValueError("Le buffer est vide, impossible d'échantillonner.")
-        priorities = self.priorities[: self.size]
+        priorities = self.priorities[: self.size].astype(np.float64)
         probs = np.power(priorities, self.alpha)
         probs_sum = float(probs.sum())
         if probs_sum <= 0.0 or not np.isfinite(probs_sum):
             probs = np.full(self.size, 1.0 / self.size, dtype=np.float64)
         else:
-            probs = probs.astype(np.float64) / probs_sum
+            probs /= probs_sum
 
         idxs = np.random.choice(self.size, size=batch_size, p=probs)
         weights = np.power(self.size * probs[idxs], -self.beta).astype(np.float32)
@@ -173,7 +174,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
 
     def update_priorities(self, indices: np.ndarray, td_errors: np.ndarray) -> None:
         r"""Met à jour les priorités $p_i \leftarrow (|\delta_i| + 10^{-6})$ des transitions échantillonnées."""
-        self.priorities[indices] = (np.abs(td_errors) + 1e-6).astype(np.float32)
+        clipped = np.clip(np.abs(td_errors), 1e-6, 100.0)
+        self.priorities[indices] = clipped.astype(np.float32)
 
 
 class QNetwork(nn.Module):
@@ -258,18 +260,24 @@ class RainbowLiteAgent:
         )
         self.optimizer = torch.optim.Adam(self.q_net.parameters(), lr=lr)
         self.target_q_net.load_state_dict(self.q_net.state_dict())
+        self.target_q_net.eval()
 
     def select_action(self, state: np.ndarray, epsilon: float = 0.05) -> int:
         r"""Politique $\epsilon$-greedy : exploration uniforme avec prob $\epsilon$, sinon $\arg\max_a Q_\theta(s, a)$."""
         if np.random.rand() < epsilon:
             return int(np.random.randint(self.num_actions))
         state_tensor = torch.as_tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
+        was_training = self.q_net.training
+        self.q_net.eval()
         with torch.no_grad():
             q_values = self.q_net(state_tensor)
-            return int(q_values.argmax(dim=1).item())
+            action = int(q_values.argmax(dim=1).item())
+        if was_training:
+            self.q_net.train()
+        return action
 
     def compute_td_loss(self, batch: Dict[str, Any]) -> Tuple[torch.Tensor, np.ndarray]:
-        """Calcule la perte TD (DQN ou Double DQN) pondérée par les poids IS si PER est actif.
+        """Calcule la perte TD (DQN ou Double DQN) avec Huber Loss pondérée par les poids IS si PER est actif.
 
         Cible DQN classique :
             y = r + gamma * (1 - done) * max_{a'} Q_{target}(s', a')
@@ -294,13 +302,14 @@ class RainbowLiteAgent:
 
         y = rewards + self.gamma * (1.0 - dones) * next_q_values
 
-        # Calcul de la perte TD (Huber / MSE)
+        # Huber Loss (Smooth L1) : robuste aux gros pics de récompense (-25 hors piste)
         td_errors = y - q_values
+        elementwise_loss = F.smooth_l1_loss(q_values, y, reduction="none")
         if self.use_per:
             weights = torch.as_tensor(batch["weights"], dtype=torch.float32, device=self.device)
-            loss = (weights * td_errors.pow(2)).mean()
+            loss = (weights * elementwise_loss).mean()
         else:
-            loss = td_errors.pow(2).mean()
+            loss = elementwise_loss.mean()
 
         return loss, td_errors.detach().cpu().numpy()
 
@@ -333,6 +342,8 @@ class RainbowLiteAgent:
                 "q_net": self.q_net.state_dict(),
                 "target_q_net": self.target_q_net.state_dict(),
                 "config": {
+                    "state_dim": self.state_dim,
+                    "num_actions": self.num_actions,
                     "double_dqn": self.double_dqn,
                     "dueling": self.dueling,
                     "use_per": self.use_per,
