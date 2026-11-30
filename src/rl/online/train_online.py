@@ -130,10 +130,13 @@ def run_online_training(
 
     obs, _ = env.reset(seed=seed)
     ep_reward = 0.0
+    best_ep_reward = -float("inf")
     ep_idx = 0
 
     for step in range(1, total_steps + 1):
-        # Sélection de l'action via l'interface de l'agent (déclenche NotImplementedError tant que Victor n'a pas codé la méthode)
+        # Décroissance linéaire d'epsilon pour les algos discrets (DQN / Rainbow-Lite)
+        eps = max(0.05, 1.0 - 0.95 * (step / max(1, int(0.6 * total_steps))))
+
         if algo in ("drq_v2",):
             chw = np.transpose(obs["image"], (2, 0, 1))
             stacked = np.concatenate([chw, chw, chw], axis=0)
@@ -144,6 +147,8 @@ def run_online_training(
             action = agent.select_action(stacked)
         elif algo == "self_play":
             raise NotImplementedError("TODO: implémenter par Victor dans SelfPlayTrainer.run_self_play_episode")
+        elif is_discrete:
+            action = agent.select_action(obs["state"], epsilon=eps)
         else:
             out_act = agent.select_action(obs["state"])
             action = out_act[0] if isinstance(out_act, tuple) else out_act
@@ -160,9 +165,22 @@ def run_online_training(
         obs = next_obs
         if done:
             ep_idx += 1
-            print(f"[OnlineRL] Step {step:6d}/{total_steps} | Episode {ep_idx:4d} | Reward: {ep_reward:+8.2f}")
+            if ep_reward > best_ep_reward and hasattr(agent, "save"):
+                best_ep_reward = ep_reward
+                agent.save(out_dir / f"{algo}_best.pt")
+            if ep_idx % 5 == 0 or ep_idx == 1:
+                print(
+                    f"[OnlineRL] Step {step:6d}/{total_steps} | Ep {ep_idx:4d} | "
+                    f"Reward: {ep_reward:+8.2f} | Best: {best_ep_reward:+8.2f}"
+                )
             obs, _ = env.reset()
             ep_reward = 0.0
+
+    if hasattr(agent, "save"):
+        final_path = agent.save(out_dir / f"{algo}_last.pt")
+        if not (out_dir / f"{algo}_best.pt").exists():
+            agent.save(out_dir / f"{algo}_best.pt")
+        print(f"[OnlineRL] Checkpoint sauvegardé : {final_path}")
 
     env.close()
 

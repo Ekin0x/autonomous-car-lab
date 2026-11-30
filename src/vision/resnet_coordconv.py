@@ -50,18 +50,19 @@ class CoordConv2d(nn.Module):
 
     def add_coord_channels(self, x: torch.Tensor) -> torch.Tensor:
         """Génère et concatène les grilles `x_grid` et `y_grid` normalisées dans `[-1, 1]`.
-        
+
         Args:
             x: Tensor `(B, C, H, W)`
 
         Returns:
             Tensor `(B, C + 2, H, W)`
         """
-        B, C, H, W = x.shape
-        x_grid = torch.linspace(-1, 1, W, device=x.device)
-        y_grid = torch.linspace(-1, 1, H, device=x.device)
+        B, _, H, W = x.shape
+        y_vals = torch.linspace(-1.0, 1.0, H, device=x.device, dtype=x.dtype)
+        x_vals = torch.linspace(-1.0, 1.0, W, device=x.device, dtype=x.dtype)
 
-        y_grid, x_grid = torch.meshgrid(x_grid, y_grid, indexing="ij")  # (H, W)
+        # meshgrid(y_vals, x_vals, indexing="ij") produit exactement la forme (H, W)
+        y_grid, x_grid = torch.meshgrid(y_vals, x_vals, indexing="ij")
         x_coord = x_grid.unsqueeze(0).unsqueeze(0).expand(B, 1, H, W)  # (B, 1, H, W)
         y_coord = y_grid.unsqueeze(0).unsqueeze(0).expand(B, 1, H, W)  # (B, 1, H, W)
 
@@ -114,7 +115,9 @@ class ResNetCoordConv(BaseVisionModel):
 
     def __init__(self, state_dim: int = 3) -> None:
         super().__init__(model_name="resnet_coordconv", state_dim=state_dim)
-        self.coordconv = CoordConv2d(3, 64, kernel_size=3, stride=1, padding=1) #entrée de l'image 3 canaux
+        self.coordconv = CoordConv2d(3, 64, kernel_size=3, stride=1, padding=1)  # entrée 3 canaux -> 64
+        self.bn_in = nn.BatchNorm2d(64)
+        self.relu_in = nn.ReLU(inplace=True)
         self.residual_blocks = nn.Sequential(
             ResidualBlock(64, 128, stride=2),
             ResidualBlock(128, 256, stride=2),
@@ -123,7 +126,7 @@ class ResNetCoordConv(BaseVisionModel):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Passe avant `(B, 3, 64, 64) -> (B, state_dim)`."""
-        x = self.coordconv(x)
+        x = self.relu_in(self.bn_in(self.coordconv(x)))
         x = self.residual_blocks(x)
         x = F.adaptive_avg_pool2d(x, (1, 1))  # (B, 256, 1, 1)
         x = torch.flatten(x, 1)  # (B, 256)

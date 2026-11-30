@@ -30,7 +30,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.controllers.stanley import StanleyController
+from src.agent_factory import LabAgent
 from src.env.car_env import AutonomousCarEnv
 from src.env.track import TrackDifficulty
 from src.env.wrappers import VisualPerturbationWrapper
@@ -59,24 +59,12 @@ class EvalMetrics:
 
 def load_custom_agent_policy(
     algo_name: str,
-    checkpoint_path: str | Path | None,
+    checkpoint_path: str | Path | None = None,
+    state_dim: int = 11,
 ) -> Callable[[Dict[str, np.ndarray]], np.ndarray]:
-    """Charge un agent codé par Victor (Vision, Online RL, Control LQR/MPC/CBF, ou Offline RL) et retourne `obs -> action`.
-
-    Note :
-        - Pour `"stanley_aggressive"` et `"stanley_standard"`, retourne directement la baseline.
-        - Pour tous les algorithmes du laboratoire à coder par Victor, lève `NotImplementedError`.
-    """
-    if algo_name == "stanley_aggressive":
-        ctrl = StanleyController(mode="aggressive")
-        return lambda obs: ctrl.predict(obs)[0]
-    if algo_name == "stanley_standard":
-        ctrl = StanleyController(mode="standard")
-        return lambda obs: ctrl.predict(obs)[0]
-
-    raise NotImplementedError(
-        f"TODO: implémenter par Victor — Branchement de l'agent '{algo_name}' (checkpoint={checkpoint_path}) dans eval_suite.py"
-    )
+    """Charge n'importe quel agent du labo via `LabAgent` (`src/agent_factory.py`) et retourne `obs -> action`."""
+    agent = LabAgent(algo=algo_name, state_dim=state_dim, checkpoint_path=checkpoint_path)
+    return agent.act
 
 
 def evaluate_policy_in_condition(

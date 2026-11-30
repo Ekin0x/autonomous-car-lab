@@ -71,26 +71,39 @@ class TinyViT(BaseVisionModel):
         self.patch_embedding = PatchEmbedding(img_size=64, patch_size=patch_size, in_channels=3, embed_dim=embed_dim)
         self.num_patches = self.patch_embedding.num_patches
 
-        self.cls_token = nn.Parameter(torch.zeros(1,1,embed_dim))
-        self.pos_embed = nn.Parameter(torch.zeros(1, 1 + self.num_patches, embed_dim))
+        self.cls_token = nn.Parameter(torch.empty(1, 1, embed_dim))
+        self.pos_embed = nn.Parameter(torch.empty(1, 1 + self.num_patches, embed_dim))
+        nn.init.trunc_normal_(self.cls_token, std=0.02)
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        self.pos_drop = nn.Dropout(p=dropout)
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=embed_dim,
+            nhead=num_heads,
+            dim_feedforward=int(embed_dim * mlp_ratio),
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
         self.transformer_encoder = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(d_model=embed_dim, nhead=num_heads, dim_feedforward=int(embed_dim * mlp_ratio), dropout=dropout, activation="gelu", batch_first=True),
-            num_layers=depth
+            encoder_layer,
+            num_layers=depth,
+            enable_nested_tensor=False,
         )
         self.mlp_head = nn.Sequential(
             nn.LayerNorm(embed_dim),
-            nn.Linear(embed_dim, state_dim)
+            nn.Linear(embed_dim, state_dim),
         )
-
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Passe avant `(B, 3, 64, 64) -> (B, state_dim)` à partir de la représentation du token `[CLS]`."""
         x = self.patch_embedding(x)  # (B, num_patches, embed_dim)
         cls_token = self.cls_token.expand(x.size(0), -1, -1)  # (B, 1, embed_dim)
         x = torch.cat((cls_token, x), dim=1)  # (B, 1 + num_patches, embed_dim)
-        x = x + self.pos_embed  # (B, 1 + num_patches, embed_dim)
+        x = self.pos_drop(x + self.pos_embed)  # (B, 1 + num_patches, embed_dim)
         x = self.transformer_encoder(x)  # (B, 1 + num_patches, embed_dim)
-        cls_token_final = x[:,0]
+        cls_token_final = x[:, 0]
         pred_state = self.mlp_head(cls_token_final)  # (B, state_dim)
         return pred_state
         
