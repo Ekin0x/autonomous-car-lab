@@ -81,17 +81,39 @@ class ActorCriticMLP(nn.Module):
         super().__init__()
         self.state_dim = state_dim
         self.action_dim = action_dim
-        # TODO (Victor): Définir actor_mean MLP, actor_log_std nn.Parameter, et critic_v MLP
+        self.actor_mean = nn.Sequential(
+            nn.Linear(state_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, action_dim),
+        )
+        self.actor_log_std = nn.Parameter(torch.zeros(action_dim))  # log(σ) appris
+
+        self.critic_v = nn.Sequential(
+            nn.Linear(state_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, 1),
+        )
 
     def forward(self, state: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Retourne `(action_mean, action_log_std, state_value)`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        action_mean = self.actor_mean(state)
+        action_log_std = self.actor_log_std.expand_as(action_mean)
+        state_value = self.critic_v(state)
+        return action_mean, action_log_std, state_value
 
     def evaluate_actions(
         self, states: torch.Tensor, actions: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Retourne `(log_probs, state_values, entropy)` pour la perte PPO."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        action_mean, action_log_std, state_values = self.forward(states)
+        dist = torch.distributions.Normal(action_mean, action_log_std.exp())
+        log_probs = dist.log_prob(actions).sum(dim=-1, keepdim=True)
+        entropy = dist.entropy().sum(dim=-1, keepdim=True) #Je comprends pas bien de qu'on fait ici, que ce soit la méthode .entropy ou l'idée
+        return log_probs, state_values, entropy
 
 
 class PPOAgent:
@@ -114,10 +136,22 @@ class PPOAgent:
         self.clip_eps = clip_eps
         self.device = torch.device(device)
         self.ac = ActorCriticMLP(state_dim, action_dim).to(self.device)
+        self.optimizer = torch.optim.Adam(self.ac.parameters(), lr=lr)
 
     def select_action(self, state: np.ndarray, deterministic: bool = False) -> Tuple[np.ndarray, float, float]:
         """Échantillonne une action et retourne `(action, log_prob, value)`."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        state = torch.from_numpy(state).float().unsqueeze(0).to(self.device)
+        with torch.no_grad():
+            action_mean, action_log_std, state_value = self.ac(state)
+            dist = torch.distributions.Normal(action_mean, action_log_std.exp())
+            if deterministic:
+                action = action_mean
+            else:
+                action = dist.sample() #C'est quoi .sample ?
+            log_prob = dist.log_prob(action).sum(dim=-1).item() #C'est quoi .item ?
+            return action.cpu().numpy().flatten(), log_prob, state_value.item()
+          
+
 
     def compute_gae(
         self,
@@ -127,11 +161,28 @@ class PPOAgent:
         last_value: float,
     ) -> Tuple[np.ndarray, np.ndarray]:
         r"""Calcule les avantages $\hat{A}_t$ et les cibles de valeur $R_t = \hat{A}_t + V(s_t)$ via GAE($\gamma, \lambda$)."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        advantages = np.zeros_like(rewards)
+        gae = 0.0
+        for t in reversed(range(len(rewards))):
+            if t == len(rewards) - 1:
+                next_value = last_value
+                next_non_terminal = 1.0 - dones[t]
+            else:
+                next_value = values[t + 1]
+                next_non_terminal = 1.0 - dones[t + 1]
+            delta = rewards[t] + self.gamma * next_value * next_non_terminal - values[t]
+            gae = delta + self.gamma * self.gae_lambda * next_non_terminal * gae
+            advantages[t] = gae
+        returns = advantages + values
+        return advantages, returns
 
     def update(self, rollout_batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
         r"""Optimise l'objectif surrogate clippé $L^{\text{CLIP}} - c_1 L^{VF} + c_2 S[\pi_\theta]$ sur K époques."""
-        raise NotImplementedError("TODO: implémenter par Victor")
+        advantages = rollout_batch["advantages"]
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        states = rollout_batch["states"]
+        actions = rollout_batch["actions"]
+        #Je m'arrête la je comprends pas assez ce qu'il se passe
 
 
 # ==============================================================================
