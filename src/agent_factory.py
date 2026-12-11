@@ -310,15 +310,24 @@ class LabAgent:
         if pilot in ("ppo", "td3", "sac", "droq", "crossq", "drq_v2", "curl", "mini_dreamer", "td_mpc2"):
             from src.rl.online.train_online import build_online_agent
 
+            inferred_dim = self.state_dim
+            if has_ckpt and ckpt is not None:
+                try:
+                    raw_ckpt = torch.load(ckpt, map_location="cpu", weights_only=False)
+                    if isinstance(raw_ckpt, dict) and "state_dim" in raw_ckpt:
+                        inferred_dim = int(raw_ckpt["state_dim"])
+                except Exception:
+                    pass
+
             agent = build_online_agent(
                 algo=pilot,  # type: ignore[arg-type]
-                state_dim=self.state_dim,
+                state_dim=inferred_dim,
                 num_discrete_actions=self.discretizer.num_actions,
                 device=self.device,
             )
             if has_ckpt and ckpt is not None and hasattr(agent, "load"):
                 agent.load(ckpt)
-                print(f"[AgentFactory] ✅ Pilote '{pilot}' chargé depuis : {ckpt}")
+                print(f"[AgentFactory] ✅ Pilote '{pilot}' chargé depuis : {ckpt} (state_dim={inferred_dim})")
             self.backend = agent
             return
 

@@ -192,8 +192,13 @@ def run_online_training(
     episode_steps: List[int] = []
     losses_log: List[float] = []
 
+    # Buffer rollout on-policy dédié à PPO
+    ppo_rollout_steps = 1024
+    ppo_states, ppo_actions, ppo_rewards, ppo_values, ppo_log_probs, ppo_dones = [], [], [], [], [], []
+
     for step in range(1, total_steps + 1):
         eps = max(0.05, eps_start - (eps_start - 0.05) * (step / max(1, int(0.65 * total_steps))))
+        ppo_logp, ppo_val = 0.0, 0.0
 
         if algo == "drq_v2":
             chw = np.transpose(obs["image"], (2, 0, 1))
@@ -207,6 +212,8 @@ def run_online_training(
             raise NotImplementedError("TODO: implémenter par Victor dans SelfPlayTrainer.run_self_play_episode")
         elif is_discrete:
             action = agent.select_action(obs["state"], epsilon=eps)
+        elif algo == "ppo":
+            action, ppo_logp, ppo_val = agent.select_action(obs["state"], deterministic=False)
         else:
             out_act = agent.select_action(obs["state"])
             action = out_act[0] if isinstance(out_act, tuple) else out_act
@@ -216,7 +223,33 @@ def run_online_training(
         ep_reward += float(reward)
         ep_len += 1
 
-        if hasattr(agent, "buffer"):
+        if algo == "ppo":
+            ppo_states.append(obs["state"].copy())
+            ppo_actions.append(np.asarray(action, dtype=np.float32).copy())
+            ppo_rewards.append(float(reward))
+            ppo_values.append(float(ppo_val))
+            ppo_log_probs.append(float(ppo_logp))
+            ppo_dones.append(float(terminated))
+
+            if len(ppo_states) >= ppo_rollout_steps or step == total_steps:
+                _, _, last_val = agent.select_action(next_obs["state"], deterministic=True)
+                advs, rets = agent.compute_gae(
+                    np.array(ppo_rewards, dtype=np.float32),
+                    np.array(ppo_values, dtype=np.float32),
+                    np.array(ppo_dones, dtype=np.float32),
+                    0.0 if terminated else float(last_val),
+                )
+                rollout_batch = {
+                    "states": torch.from_numpy(np.array(ppo_states, dtype=np.float32)),
+                    "actions": torch.from_numpy(np.array(ppo_actions, dtype=np.float32)),
+                    "log_probs": torch.from_numpy(np.array(ppo_log_probs, dtype=np.float32)),
+                    "returns": torch.from_numpy(rets.astype(np.float32)),
+                    "advantages": torch.from_numpy(advs.astype(np.float32)),
+                }
+                upd = agent.update(rollout_batch)
+                losses_log.append(float(upd.get("policy_loss", 0.0)))
+                ppo_states, ppo_actions, ppo_rewards, ppo_values, ppo_log_probs, ppo_dones = [], [], [], [], [], []
+        elif hasattr(agent, "buffer"):
             # IMPORTANT RL : bootstrap mask = terminated uniquement (pas truncated !)
             agent.buffer.add(obs["state"], action, float(reward), next_obs["state"], bool(terminated))
             if getattr(agent.buffer, "size", 0) >= max(batch_size, 256):
