@@ -268,7 +268,8 @@ def run_race_arena(
     p2_vision_model: str | None = None,
     save_root: str | Path = "checkpoints",
     difficulty: TrackDifficulty = "hard",
-    laps: int = 5,
+    laps: int = 3,
+    stop_on_laps: bool = False,
     seed: int = 42,
     perturb_cameras: bool = False,
     headless_steps: int = 0,
@@ -284,7 +285,7 @@ def run_race_arena(
         difficulty=difficulty,
         enable_opponent=True,
         opponent_speed_scale=1.0,
-        max_episode_steps=8000,
+        max_episode_steps=max(8000, headless_steps + 500),
         regenerate_track_on_reset=True,
         seed=seed,
     )
@@ -401,6 +402,9 @@ def run_race_arena(
             if frame_callback is not None:
                 frame_callback(frame, step_idx)
 
+            if stop_on_laps and (env.ego_laps >= laps or env.opp_laps >= laps):
+                break
+
             if term or trunc:
                 ego_obs, _ = env.reset(options={"regenerate_track": False, "grid_start": True, "opponent_lead_m": 14.0})
                 opp_obs = env.get_opponent_obs()
@@ -428,6 +432,8 @@ def run_race_arena(
             "p2_max_kmh": round(float(np.max(speeds_p2)) if speeds_p2 else 0.0, 1),
             "p1_rmse_lat_m": round(float(np.sqrt(np.mean(sq_lat_p1))) if sq_lat_p1 else 0.0, 3),
             "p2_rmse_lat_m": round(float(np.sqrt(np.mean(sq_lat_p2))) if sq_lat_p2 else 0.0, 3),
+            "p1_laps": int(env.ego_laps),
+            "p2_laps": int(env.opp_laps),
             "p1_lap_pct": round(100.0 * best_p1_dist / track_len, 1),
             "p2_lap_pct": round(100.0 * best_p2_dist / track_len, 1),
             "p1_drift_pct": round(100.0 * drift_p1 / max(1, headless_steps), 1),
