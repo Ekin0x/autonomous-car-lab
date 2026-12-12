@@ -407,16 +407,17 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         # 1. Intégration physique Ego
         state = self.physics.step(act_ego, slipstream_boost=self.ego_slipstream)
         self.step_count += 1
-        self.trajectory_history.append((state.x, state.y))
-        if len(self.trajectory_history) > 450:
-            self.trajectory_history.pop(0)
-        if state.is_drifting:
-            c, s = np.cos(state.yaw), np.sin(state.yaw)
-            rx, ry = state.x - 1.5 * c, state.y - 1.5 * s
-            self.skid_marks.append((rx - 0.75 * s, ry + 0.75 * c))
-            self.skid_marks.append((rx + 0.75 * s, ry - 0.75 * c))
-            if len(self.skid_marks) > 900:
-                self.skid_marks = self.skid_marks[-900:]
+        if self.render_mode is not None:
+            self.trajectory_history.append((state.x, state.y))
+            if len(self.trajectory_history) > 450:
+                self.trajectory_history.pop(0)
+            if state.is_drifting:
+                c, s = np.cos(state.yaw), np.sin(state.yaw)
+                rx, ry = state.x - 1.5 * c, state.y - 1.5 * s
+                self.skid_marks.append((rx - 0.75 * s, ry + 0.75 * c))
+                self.skid_marks.append((rx + 0.75 * s, ry - 0.75 * c))
+                if len(self.skid_marks) > 900:
+                    self.skid_marks = self.skid_marks[-900:]
 
         # 2. Intégration physique Rival (si actif)
         if self.enable_opponent:
@@ -427,14 +428,15 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
             )
             opp_state = self.opponent_physics.step(act_opp, slipstream_boost=self.opp_slipstream)
             self.opp_last_action = act_opp
-            self.opp_trajectory_history.append((opp_state.x, opp_state.y))
-            if len(self.opp_trajectory_history) > 450:
-                self.opp_trajectory_history.pop(0)
-            if opp_state.is_drifting:
-                c, s = np.cos(opp_state.yaw), np.sin(opp_state.yaw)
-                rx, ry = opp_state.x - 1.5 * c, opp_state.y - 1.5 * s
-                self.skid_marks.append((rx - 0.75 * s, ry + 0.75 * c))
-                self.skid_marks.append((rx + 0.75 * s, ry - 0.75 * c))
+            if self.render_mode is not None:
+                self.opp_trajectory_history.append((opp_state.x, opp_state.y))
+                if len(self.opp_trajectory_history) > 450:
+                    self.opp_trajectory_history.pop(0)
+                if opp_state.is_drifting:
+                    c, s = np.cos(opp_state.yaw), np.sin(opp_state.yaw)
+                    rx, ry = opp_state.x - 1.5 * c, opp_state.y - 1.5 * s
+                    self.skid_marks.append((rx - 0.75 * s, ry + 0.75 * c))
+                    self.skid_marks.append((rx + 0.75 * s, ry - 0.75 * c))
 
         # 3. Résolution des collisions roue-contre-roue
         collision = self._resolve_car_collision()
