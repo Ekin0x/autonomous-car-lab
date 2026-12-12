@@ -129,10 +129,27 @@ def compose_arena_dashboard(
     total_laps: int = 3,
     height: int = 620,
     banner_title: str | None = None,
+    overtake_flash_steps: int = 0,
+    overtake_count: int = 0,
 ) -> tuple[np.ndarray, dict[str, tuple[int, int, int, int]]]:
-    """Assemble le HUD de course 1v1 (Vue Globale + 2 Caméras 64x64 + Classement P1/P2 + Boutons)."""
+    """Assemble le HUD de course 1v1 Broadcast F1 (Vue Globale + 2 Caméras + Classement + Overtakes)."""
     global_view = env.render_global_view(target_height=height)
     gh, gw, _ = global_view.shape
+
+    # Bannière spectaculaire "OVERTAKE!" sur la vue globale quand un dépassement vient d'avoir lieu
+    if overtake_flash_steps > 0:
+        cv2.rectangle(global_view, (18, 16), (305, 62), (245, 130, 15), -1)
+        cv2.rectangle(global_view, (18, 16), (305, 62), (255, 250, 220), 2)
+        cv2.putText(
+            global_view,
+            f"OVERTAKE! (#{overtake_count})",
+            (32, 47),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.82,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
 
     panel_w = 410
     panel = np.full((gh, panel_w, 3), 20, dtype=np.uint8)
@@ -197,17 +214,24 @@ def compose_arena_dashboard(
     cv2.putText(panel, p1_str, (26, y_board + 54), cv2.FONT_HERSHEY_SIMPLEX, 0.42, p1_col, 1, cv2.LINE_AA)
     cv2.putText(panel, p2_str, (26, y_board + 82), cv2.FONT_HERSHEY_SIMPLEX, 0.42, p2_col, 1, cv2.LINE_AA)
 
-    # 4. Télémétrie comparée
+    # 4. Télémétrie comparée (Vitesse, Drift, Aspiration DRS, Dépassements)
     y_tel = y_board + 124
+    c1_tags = (" [DRIFT]" if s1.is_drifting else "") + (" [DRAFT]" if env.ego_slipstream > 0.25 else "")
+    c2_tags = (" [DRIFT]" if s2.is_drifting else "") + (" [DRAFT]" if env.opp_slipstream > 0.25 else "")
     tel_lines = [
-        f"Car 1 Speed : {s1.v * 3.6:5.1f} km/h  {'[DRIFT!]' if s1.is_drifting else ''}",
-        f"Car 2 Speed : {s2.v * 3.6:5.1f} km/h  {'[DRIFT!]' if s2.is_drifting else ''}",
-        f"Distance C1 : {env.ego_total_s:6.1f} m   | C2: {env.opp_total_s:6.1f} m",
-        f"Contact 1v1 : {'COLLISION ROUE-ROUE!' if env.last_collision else 'CLEAR'}",
+        f"Car 1 : {s1.v * 3.6:5.1f} km/h{c1_tags}",
+        f"Car 2 : {s2.v * 3.6:5.1f} km/h{c2_tags}",
+        f"Dist  : C1 {env.ego_total_s:6.0f}m | C2 {env.opp_total_s:6.0f}m | Overtakes: {overtake_count}",
+        f"Duel  : {'CONTACT ROUE-ROUE!' if env.last_collision else 'WHEEL-TO-WHEEL CLEAR'}",
     ]
     for line in tel_lines:
-        col = (255, 175, 55) if ("DRIFT" in line or "COLLISION" in line) else (215, 222, 232)
-        cv2.putText(panel, line, (20, y_tel), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv2.LINE_AA)
+        if "[DRAFT]" in line:
+            col = (80, 245, 255)
+        elif "[DRIFT]" in line or "CONTACT" in line:
+            col = (255, 175, 55)
+        else:
+            col = (215, 222, 232)
+        cv2.putText(panel, line, (20, y_tel), cv2.FONT_HERSHEY_SIMPLEX, 0.44, col, 1, cv2.LINE_AA)
         y_tel += 24
 
     # 5. Boutons cliquables
@@ -258,6 +282,7 @@ def run_race_arena(
         difficulty=difficulty,
         enable_opponent=True,
         opponent_speed_scale=1.0,
+        race_mode=True,  # Course continue sans coupure brutale si une voiture effleure l'herbe !
         max_episode_steps=4000,
         regenerate_track_on_reset=True,
         seed=seed,
@@ -283,7 +308,7 @@ def run_race_arena(
         model_path=p2_model,
         vision_model_path=p2_vision_model,
         save_root=save_root,
-        speed_scale=0.95,
+        speed_scale=1.0,
         agent_override=p2_agent_override,
     )
 
@@ -310,6 +335,7 @@ def run_race_arena(
 
     if headless_steps > 0:
         overtakes = 0
+        overtake_flash = 0
         collisions = 0
         p1_off_tracks = 0
         speeds_p1, speeds_p2 = [], []
@@ -349,10 +375,21 @@ def run_race_arena(
             cur_leader = 1 if final_gap >= 0.0 else 2
             if cur_leader != prev_leader:
                 overtakes += 1
+                overtake_flash = 30
                 prev_leader = cur_leader
+            elif overtake_flash > 0:
+                overtake_flash -= 1
 
             frame, _ = compose_arena_dashboard(
-                env, p1_driver, p2_driver, ego_obs["image"], opp_obs["image"], total_laps=laps, banner_title=banner_title
+                env,
+                p1_driver,
+                p2_driver,
+                ego_obs["image"],
+                opp_obs["image"],
+                total_laps=laps,
+                banner_title=banner_title,
+                overtake_flash_steps=overtake_flash,
+                overtake_count=overtakes,
             )
             if writer is not None:
                 bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
@@ -411,6 +448,9 @@ def run_race_arena(
 
     difficulties: list[TrackDifficulty] = ["easy", "medium", "hard", "mixed"]
     saved_ai_type = p1_type if p1_type != "human" else "stanley_aggressive"
+    live_overtakes = 0
+    live_flash = 0
+    live_prev_leader = 1 if (env.ego_total_s >= env.opp_total_s) else 2
     running = True
 
     while running:
@@ -476,8 +516,24 @@ def run_race_arena(
             ego_obs = dict(ego_obs, image=p1_pert.apply(ego_obs["image"]))
             opp_obs = dict(opp_obs, image=p2_pert.apply(opp_obs["image"]))
 
+        cur_leader = 1 if (env.ego_total_s >= env.opp_total_s) else 2
+        if cur_leader != live_prev_leader:
+            live_overtakes += 1
+            live_flash = 30
+            live_prev_leader = cur_leader
+        elif live_flash > 0:
+            live_flash -= 1
+
         hud_rgb, buttons = compose_arena_dashboard(
-            env, p1_driver, p2_driver, ego_obs["image"], opp_obs["image"], total_laps=laps, banner_title=banner_title
+            env,
+            p1_driver,
+            p2_driver,
+            ego_obs["image"],
+            opp_obs["image"],
+            total_laps=laps,
+            banner_title=banner_title,
+            overtake_flash_steps=live_flash,
+            overtake_count=live_overtakes,
         )
         if writer is not None:
             writer.write(cv2.cvtColor(hud_rgb, cv2.COLOR_RGB2BGR))
@@ -488,7 +544,7 @@ def run_race_arena(
         surface = pygame.surfarray.make_surface(np.transpose(hud_rgb, (1, 0, 2)))
         screen.blit(surface, (0, 0))
         pygame.display.flip()
-        clock.tick(env.metadata["render_fps"])
+        clock.tick(30)  # Rendu plus nerveux et fluide à 30 FPS en live local
 
         if terminated or truncated or env.ego_laps >= laps or env.opp_laps >= laps:
             ego_obs, _ = env.reset(options={"grid_start": True, "opponent_lead_m": 6.0})

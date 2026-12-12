@@ -34,12 +34,12 @@ class StanleyParams:
 
     # Mode de pilotage ("aggressive" ou "standard")
     aggressive: bool = True
-    v_max_target: float = 31.0      # Vitesse cible en ligne droite [m/s] (~112 km/h)
-    v_min_target: float = 8.2       # Vitesse minimale en épingle serrée [m/s]
-    a_lat_comfort: float = 10.2     # Accélération centripète cible en virage [m/s^2]
+    v_max_target: float = 42.0      # Vitesse cible en ligne droite [m/s] (~151 km/h)
+    v_min_target: float = 10.5      # Vitesse minimale en épingle serrée [m/s]
+    a_lat_comfort: float = 13.8     # Accélération centripète cible en virage [m/s^2]
 
     # Gains du régulateur PI longitudinal
-    kp_speed: float = 0.58
+    kp_speed: float = 0.65
     ki_speed: float = 0.05
     dt: float = 0.05
 
@@ -57,10 +57,10 @@ class StanleyController:
         elif mode == "standard":
             self.params = StanleyParams(
                 aggressive=False,
-                v_max_target=21.0,
-                v_min_target=7.0,
-                a_lat_comfort=6.8,
-                k_e=2.3,
+                v_max_target=33.0,
+                v_min_target=9.0,
+                a_lat_comfort=10.5,
+                k_e=2.5,
             )
         else:
             self.params = StanleyParams(aggressive=True)
@@ -89,17 +89,20 @@ class StanleyController:
             return self._target_lat_offset
 
         rel_x, rel_y, rel_vx, _ = opp_rel
-        # Détection anticipée du rival (de -3.5m côte-à-côte jusqu'à +32m devant)
-        if -3.5 < rel_x < 32.0 and abs(rel_y) < 3.6 and rel_vx < 6.0:
-            # Position latérale estimée du rival par rapport au centre de la piste
+        # Tactique F1 : rester dans l'aspiration entre 18m et 32m, puis déboîter franchement sous 18m pour doubler !
+        if 18.0 <= rel_x < 34.0 and abs(rel_y) < 4.5 and p.aggressive:
+            # S'aligner derrière le rival pour capter l'aspiration (slipstream)
+            rival_global_lat = float(np.clip(lateral_error + rel_y, -4.5, 4.5))
+            self._target_lat_offset = 0.70 * self._target_lat_offset + 0.30 * rival_global_lat
+        elif -4.0 < rel_x < 18.0 and abs(rel_y) < 4.0 and rel_vx < 7.0:
+            # Déboîtement franc du côté le plus ouvert de la piste pour le dépassement !
             rival_global_lat = lateral_error + rel_y
-            # On choisit le côté de la piste le plus ouvert avec une marge franche de 4.2m
             if rival_global_lat >= 0.0:
-                desired_offset = rival_global_lat - 4.2
+                desired_offset = rival_global_lat - 4.6
             else:
-                desired_offset = rival_global_lat + 4.2
-            desired_offset = float(np.clip(desired_offset, -4.8, 4.8))
-            self._target_lat_offset = 0.60 * self._target_lat_offset + 0.40 * desired_offset
+                desired_offset = rival_global_lat + 4.6
+            desired_offset = float(np.clip(desired_offset, -5.2, 5.2))
+            self._target_lat_offset = 0.55 * self._target_lat_offset + 0.45 * desired_offset
         else:
             self._target_lat_offset = 0.85 * self._target_lat_offset + 0.15 * apex_offset
 

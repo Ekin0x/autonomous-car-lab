@@ -62,6 +62,7 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         difficulty: TrackDifficulty = "medium",
         enable_opponent: bool = False,
         opponent_speed_scale: float = 0.88,
+        race_mode: bool = False,
         max_episode_steps: int = 1000,
         regenerate_track_on_reset: bool = True,
         camera_size: int = 64,
@@ -74,6 +75,7 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         self.difficulty: TrackDifficulty = difficulty
         self.enable_opponent = bool(enable_opponent)
         self.opponent_speed_scale = float(opponent_speed_scale)
+        self.race_mode = bool(race_mode)
         self.max_episode_steps = int(max_episode_steps)
         self.regenerate_track_on_reset = bool(regenerate_track_on_reset)
         self.camera_size = int(camera_size)
@@ -148,6 +150,8 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         self.last_opp_image: np.ndarray = np.zeros((self.camera_size, self.camera_size, 3), dtype=np.uint8)
         self.prev_rel_s_gap: float = 0.0
         self.last_collision: bool = False
+        self.ego_slipstream: float = 0.0
+        self.opp_slipstream: float = 0.0
 
         self.trajectory_history: list[Tuple[float, float]] = []
         self.opp_trajectory_history: list[Tuple[float, float]] = []
@@ -244,6 +248,8 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         self.last_action = np.zeros(2, dtype=np.float32)
         self.opp_last_action = np.zeros(2, dtype=np.float32)
         self.last_collision = False
+        self.ego_slipstream = 0.0
+        self.opp_slipstream = 0.0
         self.trajectory_history = [(self.physics.state.x, self.physics.state.y)]
         self.opp_trajectory_history = (
             [(self.opponent_physics.state.x, self.opponent_physics.state.y)]
@@ -361,6 +367,18 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         ego_obs, _, ego_reward, _, terminated, truncated, info = self.step_duel(action, opp_action)
         return ego_obs, ego_reward, terminated, truncated, info
 
+    def _compute_slipstream_factor(self, chaser: VehicleState, leader: VehicleState) -> float:
+        """Calcule l'effet d'aspiration (DRS/Slipstream) dans `[0, 1]` derrière un rival en 1v1."""
+        if chaser.v < 12.0:
+            return 0.0
+        rel = self._compute_relative_pose(chaser, leader)
+        rel_x, rel_y = float(rel[0]), float(rel[1])
+        if 3.0 < rel_x < 32.0 and abs(rel_y) < 3.4:
+            lon_factor = 1.0 - (rel_x - 3.0) / 29.0
+            lat_factor = 1.0 - abs(rel_y) / 3.4
+            return float(np.clip(lon_factor * lat_factor * 1.35, 0.0, 1.0))
+        return 0.0
+
     def step_duel(
         self,
         ego_action: np.ndarray,
@@ -374,20 +392,31 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         bool,
         Dict[str, Any],
     ]:
-        """Exécute un pas simultané 1v1 pour la voiture Ego et la voiture Rivale."""
+        """Exécute un pas simultané 1v1 pour la voiture Ego et la voiture Rivale avec aspiration."""
         act_ego = np.clip(np.asarray(ego_action, dtype=np.float32).flatten(), -1.0, 1.0)
         steer_cmd = float(act_ego[0])
 
+        # Calcul de l'aspiration (slipstream) mutuelle en mode 1v1
+        if self.enable_opponent:
+            self.ego_slipstream = self._compute_slipstream_factor(self.physics.state, self.opponent_physics.state)
+            self.opp_slipstream = self._compute_slipstream_factor(self.opponent_physics.state, self.physics.state)
+        else:
+            self.ego_slipstream = 0.0
+            self.opp_slipstream = 0.0
+
         # 1. Intégration physique Ego
-        state = self.physics.step(act_ego)
+        state = self.physics.step(act_ego, slipstream_boost=self.ego_slipstream)
         self.step_count += 1
         self.trajectory_history.append((state.x, state.y))
         if len(self.trajectory_history) > 450:
             self.trajectory_history.pop(0)
         if state.is_drifting:
-            self.skid_marks.append((state.x, state.y))
-            if len(self.skid_marks) > 600:
-                self.skid_marks.pop(0)
+            c, s = np.cos(state.yaw), np.sin(state.yaw)
+            rx, ry = state.x - 1.5 * c, state.y - 1.5 * s
+            self.skid_marks.append((rx - 0.75 * s, ry + 0.75 * c))
+            self.skid_marks.append((rx + 0.75 * s, ry - 0.75 * c))
+            if len(self.skid_marks) > 900:
+                self.skid_marks = self.skid_marks[-900:]
 
         # 2. Intégration physique Rival (si actif)
         if self.enable_opponent:
@@ -396,13 +425,16 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
                 if opponent_action is not None
                 else np.zeros(2, dtype=np.float32)
             )
-            opp_state = self.opponent_physics.step(act_opp)
+            opp_state = self.opponent_physics.step(act_opp, slipstream_boost=self.opp_slipstream)
             self.opp_last_action = act_opp
             self.opp_trajectory_history.append((opp_state.x, opp_state.y))
             if len(self.opp_trajectory_history) > 450:
                 self.opp_trajectory_history.pop(0)
             if opp_state.is_drifting:
-                self.skid_marks.append((opp_state.x, opp_state.y))
+                c, s = np.cos(opp_state.yaw), np.sin(opp_state.yaw)
+                rx, ry = opp_state.x - 1.5 * c, opp_state.y - 1.5 * s
+                self.skid_marks.append((rx - 0.75 * s, ry + 0.75 * c))
+                self.skid_marks.append((rx + 0.75 * s, ry - 0.75 * c))
 
         # 3. Résolution des collisions roue-contre-roue
         collision = self._resolve_car_collision()
@@ -425,48 +457,53 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
             self.opp_total_s += opp_progress_ds
             self.opp_laps = int(max(0.0, self.opp_total_s) // self.track.total_length)
 
-            # Si le rival sort trop loin de la piste en duel, on le remet doucement sur la ligne centrale
-            if abs(self.opp_track_info.lateral_error) > self.track.half_width + 1.8:
+            # Freinage gravier / recentrage fluide pour le rival s'il sort de piste
+            if abs(self.opp_track_info.lateral_error) > self.track.half_width + 0.8:
+                ost.v = max(4.0, ost.v * 0.90)
+            if abs(self.opp_track_info.lateral_error) > self.track.half_width + 2.4:
                 rx, ry, ryaw, _ = self.track.sample_pose(self.opp_track_info.s)
-                self.opponent_physics.reset(x=rx, y=ry, yaw=ryaw, v=max(4.0, ost.v * 0.5))
+                self.opponent_physics.reset(x=rx, y=ry, yaw=ryaw, v=max(6.0, ost.v * 0.65))
 
         # 5. Critères de sortie de piste Ego
         max_allowed_lat = self.track.half_width + 0.95
         off_track = bool(abs(track_info.lateral_error) > max_allowed_lat)
         wrong_way = bool(abs(track_info.heading_error) > 0.80 * np.pi)
 
-        # 6. Fonction de récompense enrichie (Course, Sortie de Virage & Dépassement)
-        r_progress = 1.6 * float(progress_ds)
-        v_proj = state.v * np.cos(track_info.heading_error)
-        r_speed = 0.08 * float(v_proj / self.vehicle_params.max_speed)
+        # En mode spectacle (`race_mode=True`), sortie dans l'herbe = ralentissement gravier sans couper la course !
+        if self.race_mode and (off_track or wrong_way):
+            state.v = max(4.0, state.v * 0.88)
+            if abs(track_info.lateral_error) > self.track.half_width + 2.4 or wrong_way:
+                rx, ry, ryaw, _ = self.track.sample_pose(track_info.s)
+                self.physics.reset(x=rx, y=ry, yaw=ryaw, v=max(6.0, state.v * 0.65))
 
-        # Bonus de vitesse élevée et relance franche en sortie de virage
+        # 6. Fonction de récompense enrichie (Vitesse, Sortie de Virage, Aspiration & Dépassement)
+        r_progress = 1.8 * float(progress_ds)
+        v_proj = state.v * np.cos(track_info.heading_error)
+        r_speed = 0.14 * float(v_proj / self.vehicle_params.max_speed)
+
         curv_now = abs(track_info.curvature)
         curv_near = abs(track_info.curvatures_ahead[0])
         curv_mid = abs(track_info.curvatures_ahead[1])
         is_corner_exit = (curv_now > 0.012 or curv_near > 0.012) and (curv_mid < curv_near * 0.92)
-        if is_corner_exit and act_ego[1] > 0.25 and v_proj > 10.0:
-            r_corner_exit = 0.22 * float(v_proj / self.vehicle_params.max_speed) * float(act_ego[1])
+        if is_corner_exit and act_ego[1] > 0.25 and v_proj > 12.0:
+            r_corner_exit = 0.28 * float(v_proj / self.vehicle_params.max_speed) * float(act_ego[1])
         else:
             r_corner_exit = 0.0
 
-        # Pénalité latérale et de lissage (plus permissive en duel pour autoriser le décalage de dépassement)
         lat_norm = track_info.lateral_error / self.track.half_width
-        lat_weight = 0.12 if self.enable_opponent else 0.22
+        lat_weight = 0.10 if self.enable_opponent else 0.20
         r_lateral = -lat_weight * float(lat_norm**2)
 
         steer_jerk = steer_cmd - self.prev_steer_cmd
-        r_smooth = -0.12 * float(steer_jerk**2) - 0.015 * float(steer_cmd**2)
+        r_smooth = -0.10 * float(steer_jerk**2) - 0.012 * float(steer_cmd**2)
 
-        # Pénalité si glisse incontrôlée (tête-à-queue), mais léger bonus si drift maîtrisé en épingle
-        if state.slip_ratio > 1.15:
-            r_drift = -0.35 * float(state.slip_ratio - 1.15)
-        elif state.is_drifting and curv_now > 0.025 and abs(track_info.heading_error) < 0.65:
-            r_drift = 0.06
+        if state.slip_ratio > 1.25:
+            r_drift = -0.30 * float(state.slip_ratio - 1.25)
+        elif state.is_drifting and curv_now > 0.022 and abs(track_info.heading_error) < 0.70:
+            r_drift = 0.10
         else:
             r_drift = 0.0
 
-        # Bonus de dépassement propre & pénalité de collision avec le rival
         r_overtake = 0.0
         r_collision = 0.0
         if self.enable_opponent:
@@ -474,11 +511,11 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
             if collision:
                 r_collision = -8.0
             else:
-                # Franchissement franc du rival (passage de derrière à devant)
                 if self.prev_rel_s_gap < 0.0 and new_gap >= 0.0:
-                    r_overtake = +12.0
-                # Bonus continu de rapprochement (aspiration / rattrapage)
-                r_overtake += 0.35 * float(progress_ds - opp_progress_ds)
+                    r_overtake = +18.0
+                r_overtake += 0.45 * float(progress_ds - opp_progress_ds)
+                if self.ego_slipstream > 0.25:
+                    r_overtake += 0.08 * self.ego_slipstream
             self.prev_rel_s_gap = new_gap
 
         reward = (
@@ -491,10 +528,10 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
             + r_overtake
             + r_collision
         )
-        opp_reward = 1.6 * float(opp_progress_ds) - (8.0 if collision else 0.0)
+        opp_reward = 1.8 * float(opp_progress_ds) - (8.0 if collision else 0.0)
 
         terminated = False
-        if off_track or wrong_way:
+        if (off_track or wrong_way) and not self.race_mode:
             reward = -25.0
             terminated = True
 
@@ -775,42 +812,56 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         body_color: Tuple[int, int, int],
         outline_color: Tuple[int, int, int],
         label: str | None = None,
+        long_cmd: float = 0.0,
+        slipstream: float = 0.0,
     ) -> None:
         hl = 0.5 * self.vehicle_params.length
         hw = 0.5 * self.vehicle_params.width
-        corners_body = np.array(
-            [
-                [hl, hw],
-                [hl, -hw],
-                [-hl, -hw],
-                [-hl, hw],
-            ],
-            dtype=np.float64,
-        )
         c, s = np.cos(state.yaw), np.sin(state.yaw)
         rot = np.array([[c, -s], [s, c]], dtype=np.float64)
-        corners_world = corners_body @ rot.T + np.array([state.x, state.y])
-        corners_px = self.track.world_to_pixel(corners_world).astype(np.int32)
+        pos = np.array([state.x, state.y], dtype=np.float64)
 
+        def _to_px(local_pts: np.ndarray) -> np.ndarray:
+            return self.track.world_to_pixel(local_pts @ rot.T + pos).astype(np.int32)
+
+        # Filets d'air cyan en mode Aspiration (Slipstream / DRS)
+        if slipstream > 0.25:
+            for side in (-1.0, 1.0):
+                stream_pts = _to_px(np.array([[hl + 0.5, side * hw * 1.1], [-hl - 3.5, side * hw * 1.35]]))
+                cv2.line(canvas, tuple(stream_pts[0]), tuple(stream_pts[1]), (80, 245, 255), 2, cv2.LINE_AA)
+
+        # Fumée de pneus en drift
         if state.is_drifting:
-            rear_world = np.array([[state.x - hl * c, state.y - hl * s]])
-            rear_px = self.track.world_to_pixel(rear_world).astype(np.int32)[0]
-            cv2.circle(canvas, tuple(rear_px), int(1.3 * self.track.ppm), (225, 228, 232), -1)
+            for side in (-0.8, 0.8):
+                smoke_pt = _to_px(np.array([[-hl * 0.95, side * hw * 0.75]]))[0]
+                cv2.circle(canvas, tuple(smoke_pt), int(1.25 * self.track.ppm), (225, 228, 232), -1)
 
+        # Flamme d'échappement à pleine accélération
+        if long_cmd > 0.75 and state.v > 8.0:
+            flame = _to_px(np.array([[-hl, -0.35], [-hl - 2.1, 0.0], [-hl, 0.35]]))
+            cv2.fillConvexPoly(canvas, flame, (255, 165, 30), lineType=cv2.LINE_AA)
+
+        # Carrosserie principale + cockpit sombre + aileron arrière
+        corners_px = _to_px(np.array([[hl, hw], [hl, -hw], [-hl, -hw], [-hl, hw]]))
         cv2.fillConvexPoly(canvas, corners_px, body_color, lineType=cv2.LINE_AA)
-        cv2.polylines(
-            canvas,
-            [corners_px],
-            isClosed=True,
-            color=outline_color,
-            thickness=2,
-            lineType=cv2.LINE_AA,
-        )
+        cv2.polylines(canvas, [corners_px], isClosed=True, color=outline_color, thickness=2, lineType=cv2.LINE_AA)
 
-        # Flèche de vecteur vitesse (orientée selon yaw + slip_angle pour visualiser la dérive)
+        cockpit_px = _to_px(np.array([[hl * 0.35, hw * 0.58], [hl * 0.35, -hw * 0.58], [-hl * 0.45, -hw * 0.52], [-hl * 0.45, hw * 0.52]]))
+        cv2.fillConvexPoly(canvas, cockpit_px, (22, 26, 36), lineType=cv2.LINE_AA)
+
+        wing_px = _to_px(np.array([[-hl * 0.85, hw * 1.08], [-hl * 0.85, -hw * 1.08], [-hl * 1.05, -hw * 1.08], [-hl * 1.05, hw * 1.08]]))
+        cv2.fillConvexPoly(canvas, wing_px, (30, 30, 35), lineType=cv2.LINE_AA)
+
+        # Feux stop rouges vifs lors d'un freinage appuyé
+        if long_cmd < -0.25:
+            for side in (-0.75, 0.75):
+                brk_pt = _to_px(np.array([[-hl * 0.98, side * hw]]))[0]
+                cv2.circle(canvas, tuple(brk_pt), max(3, int(0.42 * self.track.ppm)), (255, 30, 30), -1)
+
+        # Flèche de vecteur vitesse
         v_angle = state.yaw + state.slip_angle
         nose_world = np.array(
-            [[state.x, state.y], [state.x + 4.5 * np.cos(v_angle), state.y + 4.5 * np.sin(v_angle)]]
+            [[state.x, state.y], [state.x + 4.8 * np.cos(v_angle), state.y + 4.8 * np.sin(v_angle)]]
         )
         nose_px = self.track.world_to_pixel(nose_world).astype(np.int32)
         cv2.arrowedLine(
@@ -876,7 +927,9 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
                 self.opponent_physics.state,
                 body_color=(35, 145, 250),
                 outline_color=(255, 225, 45),
-                label="RIVAL",
+                label="C2",
+                long_cmd=float(self.opp_last_action[1]),
+                slipstream=self.opp_slipstream,
             )
 
         self._draw_world_car(
@@ -884,7 +937,9 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
             self.physics.state,
             body_color=(235, 45, 45),
             outline_color=(255, 245, 245),
-            label="EGO" if self.enable_opponent else None,
+            label="C1" if self.enable_opponent else None,
+            long_cmd=float(self.last_action[1]),
+            slipstream=self.ego_slipstream,
         )
 
         h, w = base_map.shape[:2]

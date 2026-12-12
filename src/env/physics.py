@@ -19,7 +19,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class VehicleParams:
-    """Paramètres physiques du véhicule typé Course / Rallye nerveux."""
+    """Paramètres physiques du véhicule typé GT / F1 nerveux et spectaculaire."""
 
     wheelbase: float = 2.55         # Empattement L = lf + lr [m]
     lf: float = 1.22                # Distance CG -> essieu avant [m]
@@ -27,18 +27,18 @@ class VehicleParams:
     length: float = 4.2             # Longueur hors-tout carrosserie [m]
     width: float = 1.9              # Largeur hors-tout carrosserie [m]
     dt: float = 0.05                # Pas d'intégration [s] (20 Hz)
-    max_steer: float = 0.62         # Angle de braquage max [rad] (~35.5 deg, très direct)
-    max_steer_rate: float = 6.8     # Vitesse angulaire de braquage max [rad/s]
-    max_accel: float = 14.0         # Accélération franche [m/s^2] (0-100 km/h en ~2.1s échelle sim)
-    max_brake: float = 19.5         # Freinage mordant [m/s^2]
-    max_speed: float = 36.0         # Vitesse de pointe [m/s] (~130 km/h)
+    max_steer: float = 0.65         # Angle de braquage max [rad] (~37 deg, très incisif)
+    max_steer_rate: float = 8.2     # Vitesse angulaire de braquage max [rad/s]
+    max_accel: float = 18.5         # Accélération explosive en relance [m/s^2]
+    max_brake: float = 25.0         # Freinage tardif mordant façon F1 [m/s^2]
+    max_speed: float = 46.0         # Vitesse de pointe [m/s] (~166 km/h)
     min_speed: float = 0.0          # Vitesse minimale [m/s]
-    c_drag: float = 0.0075          # Coefficient de traînée aéro [1/m]
-    c_roll: float = 0.20            # Décélération de roulement [m/s^2]
-    mu_tire: float = 1.35           # Coefficient d'adhérence nominale des pneus [-]
-    drift_threshold: float = 0.78   # Seuil de ratio d'adhérence déclenchant la dérive arrière [-]
-    drift_gain: float = 0.48        # Gain d'amplification survireuse au-delà du seuil [-]
-    drift_damping: float = 5.5      # Amortissement naturel du retour d'adhérence [1/s]
+    c_drag: float = 0.0062          # Coefficient de traînée aéro [1/m]
+    c_roll: float = 0.18            # Décélération de roulement [m/s^2]
+    mu_tire: float = 1.55           # Adhérence haute performance [-]
+    drift_threshold: float = 0.74   # Seuil déclenchant une glisse contrôlée spectaculaire [-]
+    drift_gain: float = 0.52        # Gain d'amplification survireuse au-delà du seuil [-]
+    drift_damping: float = 5.8      # Amortissement naturel du retour d'adhérence [1/s]
     gravity: float = 9.81           # Accélération gravitationnelle [m/s^2]
 
 
@@ -96,11 +96,16 @@ class BicycleModel:
         )
         return self.state
 
-    def step(self, action: np.ndarray | Tuple[float, float]) -> VehicleState:
-        """Intègre la dynamique du véhicule sur un pas dt = 0.05s avec gestion du drift.
+    def step(
+        self,
+        action: np.ndarray | Tuple[float, float],
+        slipstream_boost: float = 0.0,
+    ) -> VehicleState:
+        """Intègre la dynamique du véhicule sur un pas dt = 0.05s avec gestion du drift et aspiration.
 
         Args:
             action: `[steering_cmd, throttle_brake_cmd]` normalisé dans `[-1, 1]^2`.
+            slipstream_boost: Facteur d'aspiration dans `[0, 1]` derrière un rival en 1v1.
 
         Returns:
             Nouvel état `VehicleState` mis à jour.
@@ -112,6 +117,7 @@ class BicycleModel:
 
         steer_norm = float(np.clip(act[0], -1.0, 1.0))
         long_norm = float(np.clip(act[1], -1.0, 1.0))
+        draft = float(np.clip(slipstream_boost, 0.0, 1.0))
 
         # 1. Dynamique de direction ultra-réactive
         target_delta = steer_norm * p.max_steer
@@ -125,21 +131,22 @@ class BicycleModel:
         )
         delta = float(np.clip(delta, -p.max_steer, p.max_steer))
 
-        # 2. Dynamique longitudinale (accélération / freinage mordant)
+        # 2. Dynamique longitudinale (accélération / freinage mordant + effet d'aspiration DRS/Slipstream)
         if long_norm >= 0.0:
-            drive_accel = long_norm * p.max_accel
+            drive_accel = long_norm * (p.max_accel + 4.2 * draft)
         else:
             drive_accel = long_norm * p.max_brake
 
         v = self.state.v
-        aero_drag = p.c_drag * v * abs(v)
+        aero_drag = p.c_drag * (1.0 - 0.45 * draft) * v * abs(v)
         rolling_res = p.c_roll if v > 0.05 else 0.0
+        eff_max_speed = p.max_speed + 4.5 * draft
 
         # Légère perte de vitesse longitudinale par frottement de glisse en cas de fort drift
-        drift_scrub = 1.8 * abs(self._rear_slip_rad) * v if v > 1.0 else 0.0
+        drift_scrub = 1.5 * abs(self._rear_slip_rad) * v if v > 1.0 else 0.0
         accel = drive_accel - aero_drag - rolling_res - drift_scrub
 
-        v_mid = float(np.clip(v + 0.5 * accel * p.dt, p.min_speed, p.max_speed))
+        v_mid = float(np.clip(v + 0.5 * accel * p.dt, p.min_speed, eff_max_speed))
 
         # 3. Cinématique de base et calcul de la sollicitation latérale
         beta_kin = float(np.arctan((p.lr / p.wheelbase) * np.tan(delta)))
@@ -206,7 +213,7 @@ class BicycleModel:
         x_next = self.state.x + v_mid * np.cos(yaw_mid + effective_beta) * p.dt
         y_next = self.state.y + v_mid * np.sin(yaw_mid + effective_beta) * p.dt
         yaw_next = float(wrap_angle(self.state.yaw + yaw_rate * p.dt))
-        v_next = float(np.clip(v + accel * p.dt, p.min_speed, p.max_speed))
+        v_next = float(np.clip(v + accel * p.dt, p.min_speed, eff_max_speed))
 
         self.state = VehicleState(
             x=float(x_next),

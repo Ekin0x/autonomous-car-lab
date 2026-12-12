@@ -227,8 +227,8 @@ class LabAgent:
         self._stanley_helper = StanleyController(
             StanleyParams(
                 aggressive=True,
-                v_max_target=32.0 * self.speed_scale,
-                a_lat_comfort=10.5 * self.speed_scale,
+                v_max_target=42.0 * self.speed_scale,
+                a_lat_comfort=13.8 * self.speed_scale,
             )
         )
 
@@ -268,8 +268,8 @@ class LabAgent:
             self.backend = StanleyController(
                 StanleyParams(
                     aggressive=True,
-                    v_max_target=32.0 * self.speed_scale,
-                    a_lat_comfort=10.5 * self.speed_scale,
+                    v_max_target=42.0 * self.speed_scale,
+                    a_lat_comfort=13.8 * self.speed_scale,
                 )
             )
             return
