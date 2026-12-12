@@ -216,8 +216,10 @@ def compose_arena_dashboard(
 
     # 4. Télémétrie comparée (Vitesse, Drift, Aspiration DRS, Dépassements)
     y_tel = y_board + 124
-    c1_tags = (" [DRIFT]" if s1.is_drifting else "") + (" [DRAFT]" if env.ego_slipstream > 0.25 else "")
-    c2_tags = (" [DRIFT]" if s2.is_drifting else "") + (" [DRAFT]" if env.opp_slipstream > 0.25 else "")
+    ego_draft = float(getattr(env, "ego_slipstream", 0.0))
+    opp_draft = float(getattr(env, "opp_slipstream", 0.0))
+    c1_tags = (" [DRIFT]" if s1.is_drifting else "") + (" [DRAFT]" if ego_draft > 0.25 else "")
+    c2_tags = (" [DRIFT]" if s2.is_drifting else "") + (" [DRAFT]" if opp_draft > 0.25 else "")
     tel_lines = [
         f"Car 1 : {s1.v * 3.6:5.1f} km/h{c1_tags}",
         f"Car 2 : {s2.v * 3.6:5.1f} km/h{c2_tags}",
