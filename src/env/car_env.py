@@ -530,7 +530,7 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         if self.enable_opponent:
             new_gap = self.ego_total_s - self.opp_total_s
             if collision:
-                r_collision = -8.0
+                r_collision = -30.0
             else:
                 if self.prev_rel_s_gap < 0.0 and new_gap >= 0.0:
                     r_overtake = +18.0
@@ -549,11 +549,11 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
             + r_overtake
             + r_collision
         )
-        opp_reward = 1.8 * float(opp_progress_ds) - (8.0 if collision else 0.0)
+        opp_reward = 1.8 * float(opp_progress_ds) - (30.0 if collision else 0.0)
 
         terminated = False
-        if (off_track or wrong_way) and not self.race_mode:
-            reward = -25.0
+        if (off_track or wrong_way or collision) and not self.race_mode:
+            reward = -30.0 if collision else -25.0
             terminated = True
 
         truncated = bool(self.step_count >= self.max_episode_steps)
