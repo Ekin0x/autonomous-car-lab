@@ -200,10 +200,10 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         # En mode duel ou si demandé via options["grid_start"], départ arrêté/lancé près de s=0
         grid_start = bool(options.get("grid_start", self.enable_opponent))
         if grid_start:
-            s_init = float(self.track.total_length - 6.0) % self.track.total_length
-            lat_offset_ego = -0.22 * self.track.half_width
+            s_init = float(self.track.total_length - 12.0) % self.track.total_length
+            lat_offset_ego = -0.38 * self.track.half_width
             yaw_noise = 0.0
-            v_init = 4.0
+            v_init = 8.0
         else:
             s_init = float(self.np_random.uniform(0.0, self.track.total_length))
             lat_offset_ego = float(
@@ -225,13 +225,13 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         self.ego_total_s = 0.0
         self.ego_laps = 0
 
-        # Placement de la voiture rivale (décalée de +9m devant sur le côté opposé de la grille)
+        # Placement de la voiture rivale (espacement propre façon grille F1 pour éviter les crashs au départ)
         if self.enable_opponent:
-            opp_lead = float(options.get("opponent_lead_m", 9.0))
+            opp_lead = float(options.get("opponent_lead_m", 14.0))
             s_opp = (s_init + opp_lead) % self.track.total_length
             ox_ref, oy_ref, oyaw_ref, _ = self.track.sample_pose(s_opp)
             onormal = np.array([-np.sin(oyaw_ref), np.cos(oyaw_ref)], dtype=np.float64)
-            lat_offset_opp = +0.22 * self.track.half_width
+            lat_offset_opp = +0.38 * self.track.half_width
             ox = ox_ref + lat_offset_opp * float(onormal[0])
             oy = oy_ref + lat_offset_opp * float(onormal[1])
             self.opponent_physics.reset(x=ox, y=oy, yaw=oyaw_ref, v=v_init)

@@ -314,7 +314,7 @@ def run_race_arena(
         agent_override=p2_agent_override,
     )
 
-    ego_obs, _ = env.reset(seed=seed, options={"grid_start": True, "opponent_lead_m": 6.0})
+    ego_obs, _ = env.reset(seed=seed, options={"grid_start": True, "opponent_lead_m": 14.0})
     opp_obs = env.get_opponent_obs()
     p1_driver.reset()
     p2_driver.reset()
@@ -402,7 +402,7 @@ def run_race_arena(
                 frame_callback(frame, step_idx)
 
             if term or trunc:
-                ego_obs, _ = env.reset(options={"regenerate_track": False, "grid_start": True, "opponent_lead_m": 6.0})
+                ego_obs, _ = env.reset(options={"regenerate_track": False, "grid_start": True, "opponent_lead_m": 14.0})
                 opp_obs = env.get_opponent_obs()
                 p1_driver.reset()
                 p2_driver.reset()
@@ -463,14 +463,14 @@ def run_race_arena(
                 if event.key == pygame.K_ESCAPE:
                     running = False
                 elif event.key == pygame.K_r:
-                    ego_obs, _ = env.reset(options={"grid_start": True, "opponent_lead_m": 6.0})
+                    ego_obs, _ = env.reset(options={"grid_start": True, "opponent_lead_m": 14.0})
                     opp_obs = env.get_opponent_obs()
                     p1_driver.reset()
                     p2_driver.reset()
                 elif event.key == pygame.K_d:
                     idx = (difficulties.index(env.difficulty) + 1) % len(difficulties)
                     ego_obs, _ = env.reset(
-                        options={"difficulty": difficulties[idx], "grid_start": True, "opponent_lead_m": 6.0}
+                        options={"difficulty": difficulties[idx], "grid_start": True, "opponent_lead_m": 14.0}
                     )
                     opp_obs = env.get_opponent_obs()
                     p1_driver.reset()
@@ -488,7 +488,7 @@ def run_race_arena(
                 mx, my = event.pos
                 x1, y1, x2, y2 = buttons["new_track"]
                 if x1 <= mx <= x2 and y1 <= my <= y2:
-                    ego_obs, _ = env.reset(options={"grid_start": True, "opponent_lead_m": 6.0})
+                    ego_obs, _ = env.reset(options={"grid_start": True, "opponent_lead_m": 14.0})
                     opp_obs = env.get_opponent_obs()
                     p1_driver.reset()
                     p2_driver.reset()
@@ -549,7 +549,7 @@ def run_race_arena(
         clock.tick(30)  # Rendu plus nerveux et fluide à 30 FPS en live local
 
         if terminated or truncated or env.ego_laps >= laps or env.opp_laps >= laps:
-            ego_obs, _ = env.reset(options={"grid_start": True, "opponent_lead_m": 6.0})
+            ego_obs, _ = env.reset(options={"grid_start": True, "opponent_lead_m": 14.0})
             opp_obs = env.get_opponent_obs()
             p1_driver.reset()
             p2_driver.reset()
