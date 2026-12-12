@@ -124,10 +124,20 @@ def run_vision_training(
     best_epoch = 1
     best_ckpt_path = out_dir / f"{model_type}_best.pt"
 
+    # Protection contre l'écrasement accidentel du meilleur modèle existant
+    if best_ckpt_path.exists():
+        try:
+            old_ckpt = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
+            old_meta = old_ckpt.get("meta", {}) if isinstance(old_ckpt, dict) else {}
+            best_val_loss = float(old_meta.get("val_loss", float("inf")))
+        except Exception:
+            pass
+
     if resume and best_ckpt_path.exists():
-        meta = model.load(best_ckpt_path, device=device)
-        best_val_loss = float(meta.get("val_loss", float("inf")))
+        model.load(best_ckpt_path, device=device)
         print(f"[TrainVision] 🔄 Reprise depuis : {best_ckpt_path} (best_val_loss={best_val_loss:.5f})")
+    elif best_ckpt_path.exists() and best_val_loss < float("inf"):
+        print(f"[TrainVision] 🛡️ Protection active : '{best_ckpt_path.name}' ne sera écrasé que si val_loss < {best_val_loss:.5f}.")
 
     train_losses: List[float] = []
     val_losses: List[float] = []

@@ -191,22 +191,26 @@ def run_online_training(
     ep_idx = 0
     eps_start = 1.0
 
+    # Protection contre l'écrasement accidentel : on lit toujours le record précédent s'il existe
+    prev_metrics_file = out_dir / f"{algo}_metrics.json"
+    if best_ckpt_path.exists() and prev_metrics_file.exists():
+        try:
+            prev_m = json.loads(prev_metrics_file.read_text(encoding="utf-8"))
+            best_ep_reward = float(prev_m.get("best_ep_reward", -float("inf")))
+        except Exception:
+            pass
+
     # Reprise d'un entraînement existant si `resume=True`
     if resume:
         cand = Path(resume_path) if resume_path else (last_ckpt_path if last_ckpt_path.exists() else best_ckpt_path)
         if cand.exists() and hasattr(agent, "load"):
             agent.load(cand)
             eps_start = 0.25  # Exploration modérée pour affiner sans casser les poids appris
-            prev_metrics_file = out_dir / f"{algo}_metrics.json"
-            if prev_metrics_file.exists():
-                try:
-                    prev_m = json.loads(prev_metrics_file.read_text(encoding="utf-8"))
-                    best_ep_reward = float(prev_m.get("best_ep_reward", -float("inf")))
-                except Exception:
-                    pass
-            print(f"[OnlineRL] 🔄 Reprise depuis : {cand} (eps_start={eps_start}, best_prev={best_ep_reward:+.1f})")
+            print(f"[OnlineRL] 🔄 Reprise depuis : {cand} (eps_start={eps_start}, record_best={best_ep_reward:+.1f})")
         else:
             print(f"[OnlineRL] ⚠️ Reprise demandée mais aucun checkpoint trouvé à {cand} — démarrage à zéro.")
+    elif best_ckpt_path.exists():
+        print(f"[OnlineRL] 🛡️ Protection active : '{best_ckpt_path.name}' ne sera écrasé que si le record ({best_ep_reward:+.1f}) est battu.")
 
     episode_rewards: List[float] = []
     episode_lengths: List[int] = []
