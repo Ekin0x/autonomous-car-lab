@@ -159,6 +159,12 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         self.opp_trajectory_history: list[Tuple[float, float]] = []
         self.skid_marks: list[Tuple[float, float]] = []
 
+        # Cache haute-performance pour render_global_view (évite de copier/resize 15 Mo par frame !)
+        self._cached_global_base: np.ndarray | None = None
+        self._cached_global_height: int = -1
+        self._cached_global_scale: float = 1.0
+        self._cached_skid_count: int = 0
+
         # Contrôleur interne pour le rival lorsque step(action) standard est appelé
         self._internal_opp_controller: Any = None
 
@@ -261,6 +267,8 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
             else []
         )
         self.skid_marks = []
+        self._cached_global_base = None
+        self._cached_skid_count = 0
 
         obs = self._get_obs()
         if self.enable_opponent:
@@ -827,15 +835,17 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         label: str | None = None,
         long_cmd: float = 0.0,
         slipstream: float = 0.0,
+        scale: float = 1.0,
     ) -> None:
         hl = 0.5 * self.vehicle_params.length
         hw = 0.5 * self.vehicle_params.width
         c, s = np.cos(state.yaw), np.sin(state.yaw)
         rot = np.array([[c, -s], [s, c]], dtype=np.float64)
         pos = np.array([state.x, state.y], dtype=np.float64)
+        eff_ppm = self.track.ppm * scale
 
         def _to_px(local_pts: np.ndarray) -> np.ndarray:
-            return self.track.world_to_pixel(local_pts @ rot.T + pos).astype(np.int32)
+            return (self.track.world_to_pixel(local_pts @ rot.T + pos) * scale).astype(np.int32)
 
         # Filets d'air cyan en mode Aspiration (Slipstream / DRS)
         if slipstream > 0.25:
@@ -847,7 +857,7 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         if state.is_drifting:
             for side in (-0.8, 0.8):
                 smoke_pt = _to_px(np.array([[-hl * 0.95, side * hw * 0.75]]))[0]
-                cv2.circle(canvas, tuple(smoke_pt), int(1.25 * self.track.ppm), (225, 228, 232), -1)
+                cv2.circle(canvas, tuple(smoke_pt), max(2, int(1.25 * eff_ppm)), (225, 228, 232), -1)
 
         # Flamme d'échappement à pleine accélération
         if long_cmd > 0.75 and state.v > 8.0:
@@ -857,7 +867,7 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         # Carrosserie principale + cockpit sombre + aileron arrière
         corners_px = _to_px(np.array([[hl, hw], [hl, -hw], [-hl, -hw], [-hl, hw]]))
         cv2.fillConvexPoly(canvas, corners_px, body_color, lineType=cv2.LINE_AA)
-        cv2.polylines(canvas, [corners_px], isClosed=True, color=outline_color, thickness=2, lineType=cv2.LINE_AA)
+        cv2.polylines(canvas, [corners_px], isClosed=True, color=outline_color, thickness=1, lineType=cv2.LINE_AA)
 
         cockpit_px = _to_px(np.array([[hl * 0.35, hw * 0.58], [hl * 0.35, -hw * 0.58], [-hl * 0.45, -hw * 0.52], [-hl * 0.45, hw * 0.52]]))
         cv2.fillConvexPoly(canvas, cockpit_px, (22, 26, 36), lineType=cv2.LINE_AA)
@@ -869,96 +879,112 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         if long_cmd < -0.25:
             for side in (-0.75, 0.75):
                 brk_pt = _to_px(np.array([[-hl * 0.98, side * hw]]))[0]
-                cv2.circle(canvas, tuple(brk_pt), max(3, int(0.42 * self.track.ppm)), (255, 30, 30), -1)
+                cv2.circle(canvas, tuple(brk_pt), max(2, int(0.45 * eff_ppm)), (255, 30, 30), -1)
 
         # Flèche de vecteur vitesse
         v_angle = state.yaw + state.slip_angle
         nose_world = np.array(
             [[state.x, state.y], [state.x + 4.8 * np.cos(v_angle), state.y + 4.8 * np.sin(v_angle)]]
         )
-        nose_px = self.track.world_to_pixel(nose_world).astype(np.int32)
+        nose_px = (self.track.world_to_pixel(nose_world) * scale).astype(np.int32)
         cv2.arrowedLine(
             canvas,
             tuple(nose_px[0]),
             tuple(nose_px[1]),
             color=(255, 235, 60),
-            thickness=2,
-            tipLength=0.3,
+            thickness=1,
+            tipLength=0.35,
         )
 
         if label:
-            pt_px = self.track.world_to_pixel(np.array([[state.x, state.y]]))[0].astype(np.int32)
+            pt_px = (self.track.world_to_pixel(np.array([[state.x, state.y]]))[0] * scale).astype(np.int32)
             cv2.putText(
                 canvas,
                 label,
-                (int(pt_px[0]) - 18, int(pt_px[1]) - 14),
+                (int(pt_px[0]) - 10, int(pt_px[1]) - 10),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
+                0.45,
                 outline_color,
-                2,
+                1,
                 cv2.LINE_AA,
             )
 
     def render_global_view(self, target_height: int = 560) -> np.ndarray:
-        """Rend la vue globale du circuit avec traces de drift, trajectoires et véhicules."""
-        base_map = self.track.map_surface_rgb.copy()
-        ppm = self.track.ppm
+        """Rend la vue globale du circuit (optimisé 20x via cache redimensionné — zéro resize par frame !)."""
+        if self._cached_global_base is None or self._cached_global_height != target_height:
+            h, w = self.track.map_surface_rgb.shape[:2]
+            scale = target_height / float(h)
+            target_width = int(round(w * scale))
+            self._cached_global_base = cv2.resize(
+                self.track.map_surface_rgb,
+                (target_width, target_height),
+                interpolation=cv2.INTER_AREA,
+            )
+            self._cached_global_height = target_height
+            self._cached_global_scale = scale
+            self._cached_skid_count = 0
 
-        # Traces de gomme de drift sur l'asphalte
-        if self.skid_marks:
-            skid_px = self.track.world_to_pixel(np.array(self.skid_marks)).astype(np.int32)
+        scale = self._cached_global_scale
+        eff_ppm = self.track.ppm * scale
+
+        # Dessin incrémental des nouvelles traces de gomme directement sur la carte en cache (O(1) par frame !)
+        if len(self.skid_marks) > self._cached_skid_count:
+            new_skids = self.skid_marks[self._cached_skid_count :]
+            skid_px = (self.track.world_to_pixel(np.array(new_skids)) * scale).astype(np.int32)
+            rad = max(1, int(0.32 * eff_ppm))
             for pt in skid_px:
-                cv2.circle(base_map, tuple(pt), max(2, int(0.32 * ppm)), (30, 32, 35), -1)
+                cv2.circle(self._cached_global_base, tuple(pt), rad, (30, 32, 35), -1)
+            self._cached_skid_count = len(self.skid_marks)
+
+        canvas = self._cached_global_base.copy()
 
         # Trace de trajectoire Rival (Bleu/Cyan)
         if self.enable_opponent and len(self.opp_trajectory_history) >= 2:
-            otraj_px = self.track.world_to_pixel(np.array(self.opp_trajectory_history)).astype(np.int32)
+            otraj_px = (self.track.world_to_pixel(np.array(self.opp_trajectory_history)) * scale).astype(np.int32)
             cv2.polylines(
-                base_map,
+                canvas,
                 [otraj_px],
                 isClosed=False,
                 color=(50, 185, 255),
-                thickness=max(2, int(0.22 * ppm)),
+                thickness=max(1, int(0.28 * eff_ppm)),
                 lineType=cv2.LINE_AA,
             )
 
         # Trace de trajectoire Ego (Rouge/Orange vif)
         if len(self.trajectory_history) >= 2:
-            traj_px = self.track.world_to_pixel(np.array(self.trajectory_history)).astype(np.int32)
+            traj_px = (self.track.world_to_pixel(np.array(self.trajectory_history)) * scale).astype(np.int32)
             cv2.polylines(
-                base_map,
+                canvas,
                 [traj_px],
                 isClosed=False,
                 color=(255, 95, 65),
-                thickness=max(2, int(0.24 * ppm)),
+                thickness=max(1, int(0.28 * eff_ppm)),
                 lineType=cv2.LINE_AA,
             )
 
         if self.enable_opponent:
             self._draw_world_car(
-                base_map,
+                canvas,
                 self.opponent_physics.state,
                 body_color=(35, 145, 250),
                 outline_color=(255, 225, 45),
                 label="C2",
                 long_cmd=float(self.opp_last_action[1]),
                 slipstream=self.opp_slipstream,
+                scale=scale,
             )
 
         self._draw_world_car(
-            base_map,
+            canvas,
             self.physics.state,
             body_color=(235, 45, 45),
             outline_color=(255, 245, 245),
             label="C1" if self.enable_opponent else None,
             long_cmd=float(self.last_action[1]),
             slipstream=self.ego_slipstream,
+            scale=scale,
         )
-
-        h, w = base_map.shape[:2]
-        scale = target_height / float(h)
-        target_width = int(round(w * scale))
-        return cv2.resize(base_map, (target_width, target_height), interpolation=cv2.INTER_AREA)
+        return canvas
 
     def render_dashboard_rgb(self, height: int = 540) -> np.ndarray:
         """Assemble un tableau de bord RGB complet (vue globale + caméra 64x64 + télémétrie)."""

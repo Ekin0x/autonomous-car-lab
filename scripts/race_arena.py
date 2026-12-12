@@ -268,7 +268,7 @@ def run_race_arena(
     p2_vision_model: str | None = None,
     save_root: str | Path = "checkpoints",
     difficulty: TrackDifficulty = "hard",
-    laps: int = 3,
+    laps: int = 5,
     seed: int = 42,
     perturb_cameras: bool = False,
     headless_steps: int = 0,
@@ -284,7 +284,7 @@ def run_race_arena(
         difficulty=difficulty,
         enable_opponent=True,
         opponent_speed_scale=1.0,
-        max_episode_steps=4000,
+        max_episode_steps=8000,
         regenerate_track_on_reset=True,
         seed=seed,
     )
@@ -574,7 +574,7 @@ def main() -> None:
     parser.add_argument("--p2-vision-model", type=str, default=None)
     parser.add_argument("--difficulty", type=str, choices=["easy", "medium", "hard", "mixed"], default="hard")
     parser.add_argument("--perturb-cameras", action="store_true", help="Ajoute occlusions + retard FIFO sur les caméras")
-    parser.add_argument("--laps", type=int, default=3)
+    parser.add_argument("--laps", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--headless-steps", type=int, default=0)
     parser.add_argument("--record-mp4", type=str, default=None)
