@@ -282,11 +282,11 @@ def run_race_arena(
         difficulty=difficulty,
         enable_opponent=True,
         opponent_speed_scale=1.0,
-        race_mode=True,  # Course continue sans coupure brutale si une voiture effleure l'herbe !
         max_episode_steps=4000,
         regenerate_track_on_reset=True,
         seed=seed,
     )
+    env.race_mode = True  # Course continue sans coupure brutale si une voiture effleure l'herbe !
     state_dim = env.observation_space["state"].shape[0]
 
     p1_driver = ArenaDriver(
