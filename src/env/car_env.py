@@ -62,6 +62,7 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         difficulty: TrackDifficulty = "medium",
         enable_opponent: bool = False,
         opponent_speed_scale: float = 0.88,
+        opponent_policy: Any = None,
         race_mode: bool = False,
         max_episode_steps: int = 1000,
         regenerate_track_on_reset: bool = True,
@@ -75,6 +76,7 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
         self.difficulty: TrackDifficulty = difficulty
         self.enable_opponent = bool(enable_opponent)
         self.opponent_speed_scale = float(opponent_speed_scale)
+        self.opponent_policy = opponent_policy
         self.race_mode = bool(race_mode)
         self.max_episode_steps = int(max_episode_steps)
         self.regenerate_track_on_reset = bool(regenerate_track_on_reset)
@@ -242,6 +244,8 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
             self.prev_rel_s_gap = self.ego_total_s - self.opp_total_s
             if self._internal_opp_controller is not None:
                 self._internal_opp_controller.reset()
+            if self.opponent_policy is not None and hasattr(self.opponent_policy, "reset"):
+                self.opponent_policy.reset()
 
         self.step_count = 0
         self.prev_steer_cmd = 0.0
@@ -357,12 +361,19 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
     def step(
         self, action: np.ndarray
     ) -> Tuple[Dict[str, np.ndarray], float, bool, bool, Dict[str, Any]]:
-        """Exécute un pas de simulation (pilote automatiquement le rival si `enable_opponent=True`)."""
+        """Exécute un pas de simulation (pilote automatiquement le rival via `opponent_policy` ou Stanley)."""
         opp_action = np.zeros(2, dtype=np.float32)
         if self.enable_opponent:
-            opp_ctrl = self._get_internal_opp_controller()
             opp_obs = self.get_opponent_obs()
-            opp_action, _ = opp_ctrl.predict(opp_obs)
+            if self.opponent_policy is not None:
+                if hasattr(self.opponent_policy, "act"):
+                    opp_action = np.asarray(self.opponent_policy.act(opp_obs), dtype=np.float32).flatten()
+                else:
+                    pred = self.opponent_policy.predict(opp_obs)
+                    opp_action = np.asarray(pred[0] if isinstance(pred, tuple) else pred, dtype=np.float32).flatten()
+            else:
+                opp_ctrl = self._get_internal_opp_controller()
+                opp_action, _ = opp_ctrl.predict(opp_obs)
 
         ego_obs, _, ego_reward, _, terminated, truncated, info = self.step_duel(action, opp_action)
         return ego_obs, ego_reward, terminated, truncated, info

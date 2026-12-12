@@ -95,6 +95,9 @@ def run_online_training(
     vision_checkpoint: str | Path | None = None,
     difficulty: TrackDifficulty = "hard",
     enable_opponent: bool = True,
+    opponent_algo: str = "stanley_aggressive",
+    opponent_vision: str = "none",
+    opponent_checkpoint: str | Path | None = None,
     total_steps: int = 30_000,
     batch_size: int = 64,
     save_dir: str | Path = "checkpoints/online_rl",
@@ -105,7 +108,7 @@ def run_online_training(
     callback_every_steps: int = 0,
     on_progress_callback: Callable[[int, Any, Dict[str, Any]], None] | None = None,
 ) -> Dict[str, Any]:
-    """Boucle d'entraînement Online RL avec couplage Vision optionnel, métriques et callback live."""
+    """Boucle d'entraînement Online RL avec couplage Vision, choix libre de l'adversaire 1v1 et callback live."""
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -113,10 +116,27 @@ def run_online_training(
     is_discrete = algo in ("dqn", "double_dqn", "dueling_dqn", "rainbow_lite")
     use_opp = enable_opponent or (algo == "self_play")
 
+    # Instanciation optionnelle d'un modèle adversaire personnalisé (au lieu du Stanley interne)
+    opp_vis_clean = "none" if opponent_vision.strip().startswith("none") else opponent_vision.strip()
+    custom_opp_policy = None
+    if use_opp:
+        from src.agent_factory import LabAgent
+
+        custom_opp_policy = LabAgent(
+            algo=opponent_algo,
+            vision_algo=opp_vis_clean,
+            state_dim=11,
+            checkpoint_path=opponent_checkpoint,
+            save_root=save_root,
+            device=device,
+        )
+
     base_env = AutonomousCarEnv(
         render_mode=None,
         difficulty=difficulty,
         enable_opponent=use_opp,
+        opponent_speed_scale=1.0,
+        opponent_policy=custom_opp_policy,
         seed=seed,
     )
     env: Any = base_env
@@ -153,7 +173,8 @@ def run_online_training(
 
     print(
         f"[OnlineRL] Algo: {algo} | Vision: {vis_clean} | Difficulty: {difficulty} | "
-        f"Opponent: {use_opp} | StateDim: {state_dim} | Device: {device} | Steps: {total_steps}"
+        f"Opponent: {custom_opp_policy.display_name if custom_opp_policy is not None else 'None'} | "
+        f"StateDim: {state_dim} | Device: {device} | Steps: {total_steps}"
     )
 
     agent = build_online_agent(
@@ -354,6 +375,9 @@ def main() -> None:
     parser.add_argument("--vision-ckpt", type=str, default=None, help="Chemin optionnel du checkpoint vision")
     parser.add_argument("--difficulty", type=str, choices=["easy", "medium", "hard", "mixed"], default="hard")
     parser.add_argument("--opponent", action="store_true", help="Active l'adversaire 1v1")
+    parser.add_argument("--opponent-algo", type=str, default="stanley_aggressive", help="Modèle adversaire (ex: sac, td3, ppo, rainbow_lite, stanley_aggressive)")
+    parser.add_argument("--opponent-vision", type=str, default="none", help="Modèle vision de l'adversaire (ou 'none')")
+    parser.add_argument("--opponent-ckpt", type=str, default=None, help="Checkpoint optionnel du modèle adversaire")
     parser.add_argument("--steps", type=int, default=30_000)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--save-dir", type=str, default="checkpoints/online_rl")
@@ -367,6 +391,9 @@ def main() -> None:
         vision_checkpoint=args.vision_ckpt,
         difficulty=args.difficulty,  # type: ignore[arg-type]
         enable_opponent=args.opponent,
+        opponent_algo=args.opponent_algo,
+        opponent_vision=args.opponent_vision,
+        opponent_checkpoint=args.opponent_ckpt,
         total_steps=args.steps,
         batch_size=args.batch_size,
         save_dir=args.save_dir,
