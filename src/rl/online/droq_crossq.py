@@ -63,13 +63,13 @@ class DroQCritic(nn.Module):
 
 
 class DroQAgent:
-    """Agent DroQ à ratio Update-To-Data élevé (`utd_ratio = 20`)."""
+    """Agent DroQ à ratio Update-To-Data élevé (`utd_ratio = 5` par défaut pour vitesse Colab T4)."""
 
     def __init__(
         self,
         state_dim: int,
         action_dim: int = 2,
-        utd_ratio: int = 20,
+        utd_ratio: int = 5,
         dropout_p: float = 0.01,
         lr: float = 3e-4,
         gamma: float = 0.99,
@@ -110,17 +110,23 @@ class DroQAgent:
         """Exécute `self.utd_ratio` mises à jour du critique DroQ pour 1 mise à jour de l'acteur."""
         alpha = self.log_alpha.exp().detach()
         critic_loss_val = 0.0
-        last_states = None
+
+        # 1 seul transfert CPU -> GPU pour tous les UTD mini-batches (beaucoup plus rapide sur T4 !)
+        big_batch = self.buffer.sample(batch_size * self.utd_ratio, device=self.device)
+        all_states = big_batch["states"]
+        all_actions = big_batch["actions"]
+        all_rewards = big_batch["rewards"]
+        all_next_states = big_batch["next_states"]
+        all_dones = big_batch["dones"]
 
         # 1. UTD mises à jour successives du critique + Polyak
-        for _ in range(self.utd_ratio):
-            batch = self.buffer.sample(batch_size, device=self.device)
-            states = batch["states"]
-            actions = batch["actions"]
-            rewards = batch["rewards"]
-            next_states = batch["next_states"]
-            dones = batch["dones"]
-            last_states = states
+        for u in range(self.utd_ratio):
+            s0, s1 = u * batch_size, (u + 1) * batch_size
+            states = all_states[s0:s1]
+            actions = all_actions[s0:s1]
+            rewards = all_rewards[s0:s1]
+            next_states = all_next_states[s0:s1]
+            dones = all_dones[s0:s1]
 
             with torch.no_grad():
                 next_actions, next_log_prob = self.actor.sample(next_states)
@@ -131,19 +137,19 @@ class DroQAgent:
             q1_pred, q2_pred = self.critic(states, actions)
             loss_critic = F.mse_loss(q1_pred, target_q) + F.mse_loss(q2_pred, target_q)
 
-            self.critic_optimizer.zero_grad()
+            self.critic_optimizer.zero_grad(set_to_none=True)
             loss_critic.backward()
             torch.nn.utils.clip_grad_norm_(self.critic.parameters(), max_norm=10.0)
             self.critic_optimizer.step()
 
             with torch.no_grad():
                 for param, target_param in zip(self.critic.parameters(), self.critic_target.parameters()):
-                    target_param.data.copy_(self.tau * param.data + (1.0 - self.tau) * target_param.data)
+                    target_param.data.lerp_(param.data, self.tau)
 
             critic_loss_val = float(loss_critic.item())
 
         # 2. UNE seule mise à jour de l'acteur et de la température alpha après les UTD updates critiques
-        assert last_states is not None
+        last_states = all_states[-batch_size:]
         for p in self.critic.parameters():
             p.requires_grad = False
 
@@ -151,7 +157,7 @@ class DroQAgent:
         q1_pi, q2_pi = self.critic(last_states, new_actions)
         loss_actor = (alpha * log_prob - torch.min(q1_pi, q2_pi)).mean()
 
-        self.actor_optimizer.zero_grad()
+        self.actor_optimizer.zero_grad(set_to_none=True)
         loss_actor.backward()
         torch.nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=10.0)
         self.actor_optimizer.step()
@@ -160,7 +166,7 @@ class DroQAgent:
             p.requires_grad = True
 
         loss_alpha = -(self.log_alpha * (log_prob + self.target_entropy).detach()).mean()
-        self.log_alpha_optimizer.zero_grad()
+        self.log_alpha_optimizer.zero_grad(set_to_none=True)
         loss_alpha.backward()
         self.log_alpha_optimizer.step()
 
