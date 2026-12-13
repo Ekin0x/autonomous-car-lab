@@ -136,10 +136,12 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
 
         # Variables d'épisode (Ego & Rival)
         self.step_count: int = 0
+        self.stuck_steps: int = 0
         self.prev_s: float = 0.0
         self.ego_total_s: float = 0.0
         self.ego_laps: int = 0
         self.prev_steer_cmd: float = 0.0
+        self.prev_long_cmd: float = 0.0
         self.last_action: np.ndarray = np.zeros(2, dtype=np.float32)
         self.last_track_info: TrackPointInfo | None = None
         self.last_ego_image: np.ndarray = np.zeros((self.camera_size, self.camera_size, 3), dtype=np.uint8)
@@ -254,7 +256,9 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
                 self.opponent_policy.reset()
 
         self.step_count = 0
+        self.stuck_steps = 0
         self.prev_steer_cmd = 0.0
+        self.prev_long_cmd = 0.0
         self.last_action = np.zeros(2, dtype=np.float32)
         self.opp_last_action = np.zeros(2, dtype=np.float32)
         self.last_collision = False
@@ -485,10 +489,16 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
                 rx, ry, ryaw, _ = self.track.sample_pose(self.opp_track_info.s)
                 self.opponent_physics.reset(x=rx, y=ry, yaw=ryaw, v=max(6.0, ost.v * 0.65))
 
-        # 5. Critères de sortie de piste Ego
+        # 5. Critères de sortie de piste, contresens & immobilisation
         max_allowed_lat = self.track.half_width + 0.95
         off_track = bool(abs(track_info.lateral_error) > max_allowed_lat)
         wrong_way = bool(abs(track_info.heading_error) > 0.80 * np.pi)
+        v_proj = float(state.v * np.cos(track_info.heading_error))
+        if v_proj < 1.5:
+            self.stuck_steps += 1
+        else:
+            self.stuck_steps = 0
+        is_stuck = bool(self.stuck_steps >= 60)
 
         # En mode spectacle (`race_mode=True`), sortie dans l'herbe = ralentissement gravier sans couper la course !
         if self.race_mode and (off_track or wrong_way):
@@ -497,34 +507,46 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
                 rx, ry, ryaw, _ = self.track.sample_pose(track_info.s)
                 self.physics.reset(x=rx, y=ry, yaw=ryaw, v=max(6.0, state.v * 0.65))
 
-        # 6. Fonction de récompense enrichie (Vitesse, Sortie de Virage, Aspiration & Dépassement)
-        r_progress = 1.8 * float(progress_ds)
-        v_proj = state.v * np.cos(track_info.heading_error)
-        r_speed = 0.14 * float(v_proj / self.vehicle_params.max_speed)
+        # 6. Système de Récompense SOTA (inspiré Gran Turismo Sophy — Nature 2022 & CAPS)
+        # 6a. Progression pure sur la spline (cœur du temps au tour)
+        r_progress = 2.2 * float(progress_ds)
 
+        # 6b. Pression de vitesse : bonus haute vitesse + pénalité anti-traînage ("lazy survival")
+        speed_ratio = v_proj / self.vehicle_params.max_speed
+        r_speed = 0.20 * float(speed_ratio)
+        if v_proj < 5.0:
+            r_speed -= 0.25 * float(1.0 - max(0.0, v_proj) / 5.0)
+
+        # 6c. Bonus de relance en sortie de virage (accélération franche quand la courbe s'ouvre)
         curv_now = abs(track_info.curvature)
         curv_near = abs(track_info.curvatures_ahead[0])
         curv_mid = abs(track_info.curvatures_ahead[1])
         is_corner_exit = (curv_now > 0.012 or curv_near > 0.012) and (curv_mid < curv_near * 0.92)
         if is_corner_exit and act_ego[1] > 0.25 and v_proj > 12.0:
-            r_corner_exit = 0.28 * float(v_proj / self.vehicle_params.max_speed) * float(act_ego[1])
+            r_corner_exit = 0.30 * float(speed_ratio) * float(act_ego[1])
         else:
             r_corner_exit = 0.0
 
-        lat_norm = track_info.lateral_error / self.track.half_width
-        lat_weight = 0.10 if self.enable_opponent else 0.20
-        r_lateral = -lat_weight * float(lat_norm**2)
+        # 6d. Barrière souple de bord de piste (GT Sophy) : ZERO pénalité sur les 72% centraux de l'asphalte
+        # -> permet à l'agent de découvrir la vraie trajectoire de course (extérieur -> corde -> extérieur) !
+        lat_ratio = abs(track_info.lateral_error) / max(self.track.half_width, 1e-4)
+        edge_excess = max(0.0, lat_ratio - 0.72)
+        r_lateral = -1.6 * float(edge_excess**2)
 
+        # 6e. Lissage d'actions CAPS (direction + gaz/frein pour éviter le bang-bang)
         steer_jerk = steer_cmd - self.prev_steer_cmd
-        r_smooth = -0.10 * float(steer_jerk**2) - 0.012 * float(steer_cmd**2)
+        long_jerk = float(act_ego[1]) - self.prev_long_cmd
+        r_smooth = -0.08 * float(steer_jerk**2) - 0.03 * float(long_jerk**2)
 
+        # 6f. Drift maîtrisé en courbe vs perte de contrôle
         if state.slip_ratio > 1.25:
-            r_drift = -0.30 * float(state.slip_ratio - 1.25)
+            r_drift = -0.35 * float(state.slip_ratio - 1.25)
         elif state.is_drifting and curv_now > 0.022 and abs(track_info.heading_error) < 0.70:
             r_drift = 0.10
         else:
             r_drift = 0.0
 
+        # 6g. Combat 1v1 SOTA (GT Sophy Passing + Proximity Safety Margin + Crash Terminal)
         r_overtake = 0.0
         r_collision = 0.0
         if self.enable_opponent:
@@ -532,11 +554,19 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
             if collision:
                 r_collision = -30.0
             else:
+                # Champ de proximité préventif (avertit l'agent AVANT le crash pour qu'il déboîte)
+                rel_opp = self._compute_relative_pose(state, self.opponent_physics.state)
+                dist_opp = float(np.hypot(rel_opp[0], rel_opp[1]))
+                if dist_opp < 5.2 and abs(rel_opp[1]) < 2.6:
+                    r_collision = -0.65 * float((5.2 - dist_opp) / 5.2)
+
+                # Milestone de dépassement propre + signal dense dans la fenêtre de combat (|gap| < 35m)
                 if self.prev_rel_s_gap < 0.0 and new_gap >= 0.0:
-                    r_overtake = +18.0
-                r_overtake += 0.45 * float(progress_ds - opp_progress_ds)
+                    r_overtake += 20.0
+                if abs(new_gap) < 35.0:
+                    r_overtake += 0.55 * float(progress_ds - opp_progress_ds)
                 if self.ego_slipstream > 0.25:
-                    r_overtake += 0.08 * self.ego_slipstream
+                    r_overtake += 0.12 * self.ego_slipstream
             self.prev_rel_s_gap = new_gap
 
         reward = (
@@ -549,15 +579,21 @@ class AutonomousCarEnv(gym.Env[Dict[str, np.ndarray], np.ndarray]):
             + r_overtake
             + r_collision
         )
-        opp_reward = 1.8 * float(opp_progress_ds) - (30.0 if collision else 0.0)
+        opp_reward = 2.2 * float(opp_progress_ds) - (30.0 if collision else 0.0)
 
         terminated = False
-        if (off_track or wrong_way or collision) and not self.race_mode:
-            reward = -30.0 if collision else -25.0
+        if (off_track or wrong_way or collision or is_stuck) and not self.race_mode:
+            if collision:
+                reward = -30.0
+            elif is_stuck:
+                reward = -15.0
+            else:
+                reward = -25.0
             terminated = True
 
         truncated = bool(self.step_count >= self.max_episode_steps)
         self.prev_steer_cmd = steer_cmd
+        self.prev_long_cmd = float(act_ego[1])
         self.last_action = act_ego
 
         ego_obs = self._get_obs()

@@ -221,11 +221,17 @@ def run_online_training(
     ppo_rollout_steps = 1024
     ppo_states, ppo_actions, ppo_rewards, ppo_values, ppo_log_probs, ppo_dones = [], [], [], [], [], []
 
+    # Warmup aléatoire SOTA (remplit le replay buffer avec des transitions variées avant les 1ères updates off-policy)
+    is_off_policy_cont = algo in ("td3", "sac", "droq", "crossq")
+    learning_starts = 0 if resume else (500 if is_off_policy_cont else max(batch_size, 256))
+
     for step in range(1, total_steps + 1):
         eps = max(0.05, eps_start - (eps_start - 0.05) * (step / max(1, int(0.65 * total_steps))))
         ppo_logp, ppo_val = 0.0, 0.0
 
-        if algo == "drq_v2":
+        if is_off_policy_cont and step <= learning_starts:
+            action = env.action_space.sample()
+        elif algo == "drq_v2":
             chw = np.transpose(obs["image"], (2, 0, 1))
             stacked = np.concatenate([chw, chw, chw], axis=0)
             action = agent.select_action(stacked, step=step)
@@ -277,7 +283,7 @@ def run_online_training(
         elif hasattr(agent, "buffer"):
             # IMPORTANT RL : bootstrap mask = terminated uniquement (pas truncated !)
             agent.buffer.add(obs["state"], action, float(reward), next_obs["state"], bool(terminated))
-            if getattr(agent.buffer, "size", 0) >= max(batch_size, 256):
+            if getattr(agent.buffer, "size", 0) >= max(batch_size, learning_starts, 256):
                 upd = agent.update(batch_size=batch_size)
                 if isinstance(upd, dict):
                     first_val = next(iter(upd.values()), None)
