@@ -21,7 +21,6 @@ from gymnasium import spaces
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
 class ActionDiscretizer:
@@ -97,9 +96,8 @@ class ReplayBuffer:
 
     def sample(self, batch_size: int, device: str | torch.device = "cpu") -> Dict[str, torch.Tensor]:
         """Échantillonne uniformément un mini-batch de taille `batch_size`."""
-        if self.size == 0:
-            raise ValueError("Le buffer est vide, impossible d'échantillonner.")
-        idxs = np.random.randint(0, self.size, size=batch_size)
+        # FIX: `np.random.choices` n'existe pas dans NumPy -> utiliser `np.random.randint(0, self.size, size=batch_size)`
+        idxs = np.random.choices(self.size, k=batch_size)
         return {
             "states": torch.from_numpy(self.states[idxs]).to(device),
             "actions": torch.from_numpy(self.actions[idxs]).to(device),
@@ -121,12 +119,10 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         state_shape: Tuple[int, ...],
         alpha: float = 0.6,
         beta_start: float = 0.4,
-        beta_increment: float = 1e-4,
     ) -> None:
         super().__init__(capacity=capacity, state_shape=state_shape)
         self.alpha = float(alpha)
         self.beta = float(beta_start)
-        self.beta_increment = float(beta_increment)
         self.priorities = np.zeros((capacity,), dtype=np.float32)
 
     def add(
@@ -138,30 +134,23 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         done: bool,
     ) -> None:
         r"""Insère une transition avec la priorité maximale courante $\max_j p_j$."""
-        max_priority = float(self.priorities[: self.size].max()) if self.size > 0 else 1.0
-        if max_priority <= 0.0:
-            max_priority = 1.0
-        insert_idx = self.ptr
+        # FIX: Calculer `max_priority` AVANT `super().add(...)` (sinon au 1er ajout `self.size` passe à 1
+        # et `self.priorities.max()` renvoie 0.0 -> toutes les priorités restent à 0 -> division par 0 dans `sample` !).
+        # Penser aussi à mettre `1.0` si `max_priority <= 0`.
         super().add(state, action, reward, next_state, done)
-        self.priorities[insert_idx] = max_priority
+        max_priority = self.priorities.max() if self.size > 0 else 1.0
+        self.priorities[(self.ptr - 1) % self.capacity] = max_priority
 
-    def sample(self, batch_size: int, device: str | torch.device = "cpu") -> Dict[str, Any]:
+    def sample(self, batch_size: int, device: str | torch.device = "cpu") -> Dict[str, torch.Tensor]:
         r"""Échantillonne selon $P(i) = p_i^\alpha / \sum_k p_k^\alpha$ et retourne aussi `indices` et `weights`."""
         if self.size == 0:
             raise ValueError("Le buffer est vide, impossible d'échantillonner.")
-        priorities = self.priorities[: self.size].astype(np.float64)
-        probs = np.power(priorities, self.alpha)
-        probs_sum = float(probs.sum())
-        if probs_sum <= 0.0 or not np.isfinite(probs_sum):
-            probs = np.full(self.size, 1.0 / self.size, dtype=np.float64)
-        else:
-            probs /= probs_sum
-
+        # FIX: Convertir `priorities` en `np.float64` AVANT `** self.alpha` et `.sum()`,
+        # sinon l'arrondi float32 fait lever `ValueError: probabilities do not sum to 1` dans `np.random.choice`.
+        priorities = self.priorities[:self.size]
+        probs = priorities ** self.alpha
+        probs /= probs.sum()
         idxs = np.random.choice(self.size, size=batch_size, p=probs)
-        weights = np.power(self.size * probs[idxs], -self.beta).astype(np.float32)
-        weights /= float(weights.max()) + 1e-8
-        self.beta = min(1.0, self.beta + self.beta_increment)
-
         return {
             "states": torch.from_numpy(self.states[idxs]).to(device),
             "actions": torch.from_numpy(self.actions[idxs]).to(device),
@@ -169,13 +158,15 @@ class PrioritizedReplayBuffer(ReplayBuffer):
             "next_states": torch.from_numpy(self.next_states[idxs]).to(device),
             "dones": torch.from_numpy(self.dones[idxs]).to(device),
             "indices": idxs,
-            "weights": torch.from_numpy(weights).to(device),
+            # FIX: Convertir `weights` en float32 (et optionnellement incrémenter `self.beta` vers 1.0)
+            "weights": np.power(self.size * probs[idxs], -self.beta),
         }
 
     def update_priorities(self, indices: np.ndarray, td_errors: np.ndarray) -> None:
         r"""Met à jour les priorités $p_i \leftarrow (|\delta_i| + 10^{-6})$ des transitions échantillonnées."""
-        clipped = np.clip(np.abs(td_errors), 1e-6, 100.0)
-        self.priorities[indices] = clipped.astype(np.float32)
+        # FIX (optionnel): Clipper `abs(td_error)` (ex: <= 100.0) pour qu'un gros crash (-30) n'écrase pas tout le buffer
+        for idx, td_error in zip(indices, td_errors):
+            self.priorities[idx] = (abs(td_error) + 1e-6)
 
 
 class QNetwork(nn.Module):
@@ -186,7 +177,6 @@ class QNetwork(nn.Module):
         self.state_dim = state_dim
         self.num_actions = num_actions
         self.hidden_dim = hidden_dim
-        # TODO (Victor): Définir les couches MLP/CNN produisant (B, num_actions)
         self.feature_layer = nn.Linear(state_dim, hidden_dim)
         self.output_layer = nn.Linear(hidden_dim, num_actions)
 
@@ -210,7 +200,6 @@ class DuelingQNetwork(nn.Module):
         self.state_dim = state_dim
         self.num_actions = num_actions
         self.hidden_dim = hidden_dim
-        # TODO (Victor): Définir le tronc commun `feature_layer`, la branche `value_stream` (1) et `advantage_stream` (num_actions)
         self.feature_layer = nn.Linear(state_dim, hidden_dim)
         self.value_stream = nn.Linear(hidden_dim, 1)
         self.advantage_stream = nn.Linear(hidden_dim, num_actions)
@@ -260,24 +249,19 @@ class RainbowLiteAgent:
         )
         self.optimizer = torch.optim.Adam(self.q_net.parameters(), lr=lr)
         self.target_q_net.load_state_dict(self.q_net.state_dict())
-        self.target_q_net.eval()
 
     def select_action(self, state: np.ndarray, epsilon: float = 0.05) -> int:
         r"""Politique $\epsilon$-greedy : exploration uniforme avec prob $\epsilon$, sinon $\arg\max_a Q_\theta(s, a)$."""
         if np.random.rand() < epsilon:
-            return int(np.random.randint(self.num_actions))
-        state_tensor = torch.as_tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
-        was_training = self.q_net.training
-        self.q_net.eval()
+            return np.random.randint(self.num_actions)
+        # FIX: Forcer `.float()` (ou `torch.as_tensor(state, dtype=torch.float32)`) pour éviter un crash si `state` est en float64
+        state_tensor = torch.from_numpy(state).unsqueeze(0).to(self.device)
         with torch.no_grad():
             q_values = self.q_net(state_tensor)
-            action = int(q_values.argmax(dim=1).item())
-        if was_training:
-            self.q_net.train()
-        return action
+            return q_values.argmax().item()
 
-    def compute_td_loss(self, batch: Dict[str, Any]) -> Tuple[torch.Tensor, np.ndarray]:
-        """Calcule la perte TD (DQN ou Double DQN) avec Huber Loss pondérée par les poids IS si PER est actif.
+    def compute_td_loss(self, batch: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, np.ndarray]:
+        """Calcule la perte TD (DQN ou Double DQN) pondérée par les poids IS si PER est actif.
 
         Cible DQN classique :
             y = r + gamma * (1 - done) * max_{a'} Q_{target}(s', a')
@@ -300,16 +284,20 @@ class RainbowLiteAgent:
             else:
                 next_q_values = self.target_q_net(next_states).max(dim=1).values
 
-        y = rewards + self.gamma * (1.0 - dones) * next_q_values
+        y = rewards + self.gamma * (1 - dones) * next_q_values
 
-        # Huber Loss (Smooth L1) : robuste aux gros pics de récompense (-25 hors piste)
+        # Calcul de la perte TD
+        # FIX (recommandé): Utiliser `F.smooth_l1_loss(q_values, y, reduction="none")` (Huber Loss) au lieu de `td_errors.pow(2)`
+        # pour éviter que les gros crashs (-30) ne fassent exploser les Q-values.
         td_errors = y - q_values
-        elementwise_loss = F.smooth_l1_loss(q_values, y, reduction="none")
+        loss = td_errors.pow(2).mean()
+
         if self.use_per:
-            weights = torch.as_tensor(batch["weights"], dtype=torch.float32, device=self.device)
-            loss = (weights * elementwise_loss).mean()
-        else:
-            loss = elementwise_loss.mean()
+            # FIX: Forcer `.float()` sur `weights` (car `np.power` retourne du float64)
+            weights = torch.from_numpy(batch["weights"]).to(self.device)
+            weights = weights / weights.max()
+            loss = (weights * td_errors.pow(2)).mean()
+        
 
         return loss, td_errors.detach().cpu().numpy()
 
